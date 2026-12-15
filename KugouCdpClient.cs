@@ -131,6 +131,19 @@ namespace KugouTimeline
             }
         }
 
+        /// <summary>
+        /// 通过 SuperCall(841) 的 seek 动作跳转酷狗播放进度。
+        /// position 为毫秒整数；该命令没有回调确认，调用后由后续 864 轮询验证。
+        /// </summary>
+        public async Task SeekAsync(double positionMs)
+        {
+            if (double.IsNaN(positionMs) || positionMs < 0) positionMs = 0;
+            long ms = (long)Math.Round(positionMs);
+            string expression = "(()=>{external.SuperCall(841,JSON.stringify({status:\"seek\",position:"
+                + ms.ToString(CultureInfo.InvariantCulture) + "}));return true;})()";
+            await EvaluateInternalAsync(expression, 1500).ConfigureAwait(false);
+        }
+
         public async Task<PlaybackSnapshot> GetPlaybackAsync()
         {
             string raw = await EvaluateInternalAsync(StatusScript, 3000).ConfigureAwait(false);

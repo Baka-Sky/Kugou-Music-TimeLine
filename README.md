@@ -31,7 +31,7 @@
 - **时间轴控件**：
   - 进度条实时跟随酷狗（包括你在酷狗界面里任意点击、拖动进度条后的位置变化）。
   - 鼠标悬停显示该位置的时间（`.000`）。
-  - 左键点击时间轴会把该位置时间复制到剪贴板。
+  - **左键点击或拖动时间轴可直接跳转酷狗播放进度**（松开鼠标时通过 `SuperCall(841)` 的 `seek` 动作发送一次，精确到毫秒）。
 - **自动连接**：自动检测本机酷狗调试端口 `127.0.0.1:9225`，断线自动重连。
 - **一键重启酷狗并连接**：自动找到 `KuGou.exe`，关闭普通启动的旧进程，再以调试参数重新启动并等待连接。
 - **平滑显示**：约 25ms 轮询一次原始进度（原始精度 100ns），配合本机 `Stopwatch` 插值与单调保护，让 `.000` 读数平滑、不因上报抖动而回跳。
@@ -102,7 +102,7 @@ external.SuperCall(commandNumber, jsonArgs)
 | 命令号 | 作用 | 参数示例 |
 | --- | --- | --- |
 | `864` | 读取当前播放信息（歌名、时长、原始进度、播放状态等） | `{"callback":"cb"}` |
-| `841` | 播放 / 暂停 | `{"status":"play"}` 或 `{"status":"pause"}` |
+| `841` | 播放 / 暂停 / 跳转进度 | `{"status":"play"}`、`{"status":"pause"}` 或 `{"status":"seek","position":<毫秒整数>}` |
 | `842` | 设置音量 | `{"status":"50"}` |
 | `846` | 读取当前音量 | `{}` |
 | `45` | 播放队列（社区资料） | 队列 JSON |
@@ -188,8 +188,16 @@ GET http://127.0.0.1:9225/json/list
 
 ### 5. 控制能力与限制
 
-- 桥接里验证到的控制只有播放/暂停（841）与音量（842/846）。
-- **没有找到可靠的 seek（跳转到指定时间）命令**，所以本程序不会向酷狗发送未知命令；点击本程序时间轴只复制该位置的时间。
+- 桥接里验证到的控制有播放/暂停/跳转进度（841）与音量（842/846）。
+- **跳转进度（seek）**：`SuperCall(841)` 的 `status` 除 `play` / `pause` 外还支持 `"seek"`，并读取 `position` 字段（单位：**毫秒整数**）：
+
+  ```js
+  external.SuperCall(841, JSON.stringify({ status: "seek", position: 60000 })); // 跳到 60 秒
+  ```
+
+  - 该命令没有回调确认，调用后由后续 864 轮询确认实际位置；
+  - 实测发送 `position: 60000` 后约 200ms 内进度即变为 ~60.1s 并继续正常播放；
+  - 本程序在时间轴上点击/拖动只是选择目标位置，**松开鼠标时**发送一次 seek，避免拖动过程中频繁跳转造成卡顿；发送后先乐观更新界面，再等待 864 回报同步，期间会忽略旧位置的回报以免界面闪回。
 - 在酷狗自己的进度条上点击/拖动后，本程序会在下一次轮询（几十毫秒内）同步到新的播放位置。
 
 ### 6. 程序内部的实现路径
@@ -204,7 +212,7 @@ GET http://127.0.0.1:9225/json/list
   - 25ms 轮询循环 + 16ms 渲染计时器（UI 线程 `async/await`）；
   - 歌曲信息/封面更新、进度锚定与平滑、状态展示；
   - "重启酷狗并连接"：通过运行中进程路径 → 注册表 `HKCR\kugou\shell\open\command` → 常见安装目录定位 `KuGou.exe`，结束现有酷狗进程后带调试参数重启并等待连接。
-- [`TimelineControl.cs`](TimelineControl.cs)：自绘时间轴（轨道、渐变进度、滑块、悬停时间气泡、点击标记）。
+- [`TimelineControl.cs`](TimelineControl.cs)：自绘时间轴（轨道、渐变进度、滑块、悬停时间气泡、拖动预览、点击/拖动松开发出 `SeekRequested`）。
 - [`TimeFormat.cs`](TimeFormat.cs)：`.000` 时间与总时长格式化。
 
 ---
@@ -428,7 +436,10 @@ durationMs = Number(duration)
 ```js
 external.SuperCall(841, JSON.stringify({ status: "pause" })); // 暂停
 external.SuperCall(841, JSON.stringify({ status: "play" }));  // 继续播放
+external.SuperCall(841, JSON.stringify({ status: "seek", position: 60000 })); // 跳转到 60 秒（position 单位：毫秒）
 ```
+
+`seek` 没有回调确认，调用后建议轮询一次 864 验证 `progress` 是否接近目标位置（允许几百毫秒误差）。
 
 ### 接入注意事项
 
@@ -463,9 +474,9 @@ external.SuperCall(841, JSON.stringify({ status: "play" }));  // 继续播放
 ```text
 KugouTimeline/
 ├─ App.xaml / App.xaml.cs          # WPF 应用入口与样式
-├─ MainWindow.xaml / .xaml.cs      # 主界面：轮询、状态同步、重启酷狗、点击复制
-├─ KugouCdpClient.cs               # 酷狗调试端口发现 + CDP WebSocket + SuperCall(864)
-├─ TimelineControl.cs              # 自绘时间轴控件（悬停时间、点击标记、进度滑块）
+├─ MainWindow.xaml / .xaml.cs      # 主界面：轮询、状态同步、点击/拖动时间轴跳转、重启酷狗
+├─ KugouCdpClient.cs               # 酷狗调试端口发现 + CDP WebSocket + SuperCall(864/841)
+├─ TimelineControl.cs              # 自绘时间轴控件（悬停时间、拖动预览、进度滑块）
 ├─ TimeFormat.cs                   # 毫秒/时长格式化
 ├─ KugouTimeline.csproj            # net481 WPF 项目文件
 ├─ README.md
@@ -478,7 +489,7 @@ KugouTimeline/
 
 - **未公开接口**：完全依赖酷狗 20.x 的内部页面桥接与 CDP 调试开关，属于非官方、未承诺兼容的接口；酷狗更新后可能失效。
 - **必须带参数启动酷狗**：普通方式启动的酷狗不会开启 9225 端口，需要重启一次（本程序提供了按钮）。
-- **不支持程序内 seek**：桥接中未找到可靠的跳转命令，本程序不会尝试；在酷狗界面里点选进度条即可，程序会自动同步新的位置。
+- **跳转进度的实现方式**：通过 `SuperCall(841)` 的 `{"status":"seek","position":<毫秒>}` 实现，松开鼠标时发送一次；该命令无回调确认，位置由后续 864 轮询验证，若酷狗未响应会在 2 秒后以实际回报为准。
 - **`.000` 的含义**：原始进度是 100ns tick，显示按毫秒向下取整并做本地时钟插值；但酷狗上报刷新约 50–100ms，且无法补偿声卡输出延迟，因此不应把它当作与声音逐采样对齐的绝对时钟。
 - **切换歌曲/暂停/缓冲**：切歌由 `filename`/`hash` 变化识别；极短的缓冲状态切换可能有轻微跳变。
 - **需要在酷狗中打开官方页面**（推荐页/搜索页）才有可调试目标；只开本地歌曲列表页可能没有目标。

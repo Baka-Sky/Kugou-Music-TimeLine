@@ -7,11 +7,12 @@ using System.Windows.Media;
 namespace KugouTimeline
 {
     /// <summary>
-    /// 歌曲时间轴：实时显示播放位置，悬停显示 .000 时间，点击发出时间点。
+    /// 歌曲时间轴：实时显示播放位置，悬停显示 .000 时间；
+    /// 点击或拖动可选择目标时间并触发 SeekRequested（松开鼠标时触发一次）。
     /// </summary>
     public class TimelineControl : FrameworkElement
     {
-        public event EventHandler<double> TimeClicked;
+        public event EventHandler<double> SeekRequested;
 
         private const double PadX = 2;
         private const double TrackTop = 40;
@@ -22,6 +23,7 @@ namespace KugouTimeline
         private double _positionMs;
         private double? _hoverMs;
         private double? _clickedMs;
+        private bool _dragging;
 
         private static readonly Brush TrackBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x26, 0x2C, 0x38)));
         private static readonly Brush ProgressBrush = CreateProgressBrush();
@@ -65,6 +67,7 @@ namespace KugouTimeline
             _positionMs = 0;
             _hoverMs = null;
             _clickedMs = null;
+            _dragging = false;
             InvalidateVisual();
         }
 
@@ -83,7 +86,8 @@ namespace KugouTimeline
             dc.DrawRoundedRectangle(TrackBrush, null,
                 new Rect(trackLeft, TrackTop, trackWidth, TrackHeight), TrackHeight / 2, TrackHeight / 2);
 
-            double ratio = _durationMs > 0 ? _positionMs / _durationMs : 0;
+            double shownPosition = _dragging && _hoverMs.HasValue ? _hoverMs.Value : _positionMs;
+            double ratio = _durationMs > 0 ? shownPosition / _durationMs : 0;
             if (ratio < 0) ratio = 0;
             if (ratio > 1) ratio = 1;
 
@@ -110,7 +114,7 @@ namespace KugouTimeline
                 dc.DrawEllipse(ThumbBrush, ThumbPen, new Point(tx, ty), ThumbRadius, ThumbRadius);
             }
 
-            // 悬停位置线与时间气泡
+            // 悬停 / 拖动位置线与时间气泡
             if (_hoverMs.HasValue && _durationMs > 0)
             {
                 double hx = trackLeft + trackWidth * Clamp01(_hoverMs.Value / _durationMs);
@@ -153,6 +157,7 @@ namespace KugouTimeline
         protected override void OnMouseLeave(MouseEventArgs e)
         {
             base.OnMouseLeave(e);
+            if (_dragging) return;
             if (_hoverMs.HasValue)
             {
                 _hoverMs = null;
@@ -165,21 +170,44 @@ namespace KugouTimeline
             base.OnMouseLeftButtonDown(e);
             if (_durationMs <= 0) return;
 
-            double ms = ComputeMs(e.GetPosition(this).X);
-            _hoverMs = ms;
-            _clickedMs = ms;
+            _dragging = true;
+            _hoverMs = ComputeMs(e.GetPosition(this).X);
             InvalidateVisual();
-
-            var handler = TimeClicked;
-            if (handler != null) handler(this, ms);
-            e.Handled = true;
             CaptureMouse();
+            e.Handled = true;
         }
 
         protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
         {
             base.OnMouseLeftButtonUp(e);
+            if (!_dragging) return;
+            if (_durationMs <= 0)
+            {
+                _dragging = false;
+                if (IsMouseCaptured) ReleaseMouseCapture();
+                return;
+            }
+
+            double ms = ComputeMs(e.GetPosition(this).X);
+            _dragging = false;
+            _hoverMs = ms;
+            _clickedMs = ms;
+            InvalidateVisual();
             if (IsMouseCaptured) ReleaseMouseCapture();
+
+            var handler = SeekRequested;
+            if (handler != null) handler(this, ms);
+            e.Handled = true;
+        }
+
+        protected override void OnLostMouseCapture(MouseEventArgs e)
+        {
+            base.OnLostMouseCapture(e);
+            if (_dragging)
+            {
+                _dragging = false;
+                InvalidateVisual();
+            }
         }
 
         private double ComputeMs(double x)

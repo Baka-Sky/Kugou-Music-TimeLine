@@ -77,13 +77,13 @@
 
         <!-- 时间轴 -->
         <StackPanel Grid.Row="3" Margin="0,6,0,0">
-            <local:TimelineControl x:Name="Timeline" Height="64" TimeClicked="Timeline_TimeClicked" />
+            <local:TimelineControl x:Name="Timeline" Height="64" SeekRequested="Timeline_SeekRequested" />
             <Grid Margin="0,2,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="左键点击时间轴可复制该位置时间（精确到 .000）" FontSize="11" Foreground="#6B7280" />
+                <TextBlock Text="左键点击或拖动时间轴可跳转酷狗播放进度（精确到 .000）" FontSize="11" Foreground="#6B7280" />
                 <TextBlock x:Name="ClickedText" Grid.Column="1" Text="" FontSize="11"
                            Foreground="#FBBF24" FontFamily="Consolas" />
             </Grid>
@@ -93,7 +93,7 @@
         <Border Grid.Row="4" VerticalAlignment="Bottom" Background="#12151B" CornerRadius="10"
                 Padding="14,10" BorderBrush="#1F2430" BorderThickness="1">
             <TextBlock x:Name="HintText"
-                       Text="在酷狗中播放或点击任意歌曲进度条，此界面会在数十毫秒内同步当前时间；若提示未检测到调试端口，请点击右上角「重启酷狗并连接」。"
+                       Text="在酷狗中播放或拖动进度条，此界面会同步当前时间；点击或拖动本程序时间轴可直接跳转酷狗播放进度。若提示未检测到调试端口，请点击右上角「重启酷狗并连接」。"
                        FontSize="11" Foreground="#7C8595" TextWrapping="Wrap" LineHeight="17" />
         </Border>
     </Grid>

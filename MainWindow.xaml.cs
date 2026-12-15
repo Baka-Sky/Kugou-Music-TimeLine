@@ -34,6 +34,8 @@ namespace KugouTimeline
         private long _anchorSw;
         private long _lastRawTicks = -1;
         private double _lastShownMs;
+        private double _seekTargetMs = double.NaN;
+        private long _seekExpireSw;
 
         public MainWindow()
         {
@@ -141,6 +143,22 @@ namespace KugouTimeline
                 SetPlayStateText("状态: " + (string.IsNullOrEmpty(snap.PlayStatus) ? "未知" : snap.PlayStatus), "#8B93A1");
 
             double rawMs = snap.ProgressTicks100Ns / 10000.0;
+
+            // 本程序刚发起的跳转：在酷狗回报接近目标前，忽略旧位置的回报，避免界面闪回
+            if (!double.IsNaN(_seekTargetMs))
+            {
+                if (songChanged || Math.Abs(rawMs - _seekTargetMs) < 800 || nowSw > _seekExpireSw)
+                {
+                    _seekTargetMs = double.NaN;
+                }
+                else
+                {
+                    _isPlaying = playing;
+                    _lastRawTicks = snap.ProgressTicks100Ns;
+                    return;
+                }
+            }
+
             bool rawChanged = snap.ProgressTicks100Ns != _lastRawTicks;
             bool seekJump = false;
             if (_lastRawTicks >= 0 && !songChanged)
@@ -245,6 +263,7 @@ namespace KugouTimeline
             _durationMs = 0;
             _lastShownMs = 0;
             _anchorRawMs = 0;
+            _seekTargetMs = double.NaN;
 
             TitleText.Text = "等待酷狗播放…";
             ArtistText.Text = "—";
@@ -281,17 +300,31 @@ namespace KugouTimeline
             }
         }
 
-        private void Timeline_TimeClicked(object sender, double ms)
+        private async void Timeline_SeekRequested(object sender, double ms)
         {
-            string text = TimeFormat.FormatMs(ms);
+            if (!_client.IsConnected || _durationMs <= 0) return;
+
+            double target = ms;
+            if (target < 0) target = 0;
+            if (target > _durationMs) target = _durationMs;
+
+            long nowSw = Stopwatch.GetTimestamp();
+            // 乐观更新界面位置，随后由 864 轮询确认
+            _anchorRawMs = target;
+            _anchorSw = nowSw;
+            _lastShownMs = target;
+            _seekTargetMs = target;
+            _seekExpireSw = nowSw + Stopwatch.Frequency * 2;
+            ClickedText.Text = "已跳转到 " + TimeFormat.FormatMs(target);
+
             try
             {
-                Clipboard.SetText(text);
-                ClickedText.Text = "点击位置 " + text + "（已复制）";
+                await _client.SeekAsync(target);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                ClickedText.Text = "点击位置 " + text;
+                _seekTargetMs = double.NaN;
+                ClickedText.Text = "跳转失败: " + ex.Message;
             }
         }
 
