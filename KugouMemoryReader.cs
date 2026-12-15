@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 
@@ -40,8 +41,18 @@ namespace KugouTimeline
         private const long OffR_Duration = 0x778;
         private const long OffR_PlayState = 0x870;
 
+        // 无参数模式跳转进度：
+        // kugou.dll + 0x2457BF0 -> G；G+0x18 -> H（kgplayer 对象）；
+        // H 的虚表 +0x50 -> kgplayer.dll+0xEE50 -> 实际 seek 方法（rcx=H, rdx=目标 100ns ticks）
+        private const long RvaSeekSingleton = 0x2457BF0;
+        private const long OffG_H = 0x18;
+        private const long OffH_SeekMethod = 0x50;
+
         private const uint PROCESS_VM_READ = 0x0010;
         private const uint PROCESS_QUERY_INFORMATION = 0x0400;
+        private const uint PROCESS_VM_WRITE = 0x0020;
+        private const uint PROCESS_VM_OPERATION = 0x0008;
+        private const uint PROCESS_CREATE_THREAD = 0x0002;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
@@ -49,6 +60,29 @@ namespace KugouTimeline
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr baseAddress,
             byte[] buffer, int size, out IntPtr bytesRead);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteProcessMemory(IntPtr hProcess, IntPtr baseAddress,
+            byte[] buffer, int size, out IntPtr bytesWritten);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr VirtualAllocEx(IntPtr hProcess, IntPtr lpAddress,
+            UIntPtr dwSize, uint flAllocationType, uint flProtect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool VirtualFreeEx(IntPtr hProcess, IntPtr lpAddress,
+            UIntPtr dwSize, uint dwFreeType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateRemoteThread(IntPtr hProcess, IntPtr lpThreadAttributes,
+            UIntPtr dwStackSize, IntPtr lpStartAddress, IntPtr lpParameter,
+            uint dwCreationFlags, out uint lpThreadId);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetExitCodeThread(IntPtr hThread, out uint lpExitCode);
 
         [DllImport("kernel32.dll")]
         private static extern bool CloseHandle(IntPtr handle);
@@ -61,9 +95,11 @@ namespace KugouTimeline
         private IntPtr _hwnd;
         private long _kugouBase;
         private int _pid;
+        private bool _canSeek;
 
         public string LastError { get; private set; }
         public int ProcessId { get { return _pid; } }
+        public bool CanSeek { get { return _canSeek; } }
 
         public bool IsConnected
         {
@@ -100,7 +136,15 @@ namespace KugouTimeline
                 return false;
             }
 
-            IntPtr handle = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, main.Id);
+            // 优先申请写/远程线程权限用于跳转进度；失败则退回只读权限
+            IntPtr handle = OpenProcess(
+                PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD,
+                false, main.Id);
+            bool canSeek = handle != IntPtr.Zero;
+            if (handle == IntPtr.Zero)
+            {
+                handle = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, main.Id);
+            }
             if (handle == IntPtr.Zero)
             {
                 LastError = "无法打开酷狗进程（错误 " + Marshal.GetLastWin32Error() + "）";
@@ -141,6 +185,7 @@ namespace KugouTimeline
             _hProcess = handle;
             _pid = main.Id;
             _kugouBase = moduleBase;
+            _canSeek = canSeek;
             try
             {
                 main.Refresh();
@@ -293,6 +338,113 @@ namespace KugouTimeline
             _hwnd = IntPtr.Zero;
             _kugouBase = 0;
             _pid = 0;
+            _canSeek = false;
+        }
+
+        /// <summary>
+        /// 无参数模式跳转进度：调用酷狗自身 seek 方法（kgplayer，rcx=H，rdx=100ns ticks）。
+        /// 成功返回 null，失败返回错误信息。该操作会在酷狗进程内临时创建远程线程，调用后立即释放。
+        /// </summary>
+        public string Seek(double positionMs)
+        {
+            if (!IsConnected || _hProcess == IntPtr.Zero) return "未连接酷狗进程";
+            if (!_canSeek) return "当前权限不足，无法跳转进度";
+
+            try
+            {
+                long s, a, b, c, d, e, q, m, r;
+                if (!ReadPointer((long)_kugouBase + RvaGlobalSingleton, out s)) return "读取播放器指针失败";
+                if (!ReadPointer(s + OffS_A, out a)) return "读取播放器指针失败";
+                if (!ReadPointer(a + OffA_B, out b)) return "读取播放器指针失败";
+                if (!ReadPointer(b + OffB_C, out c)) return "读取播放器指针失败";
+                if (!ReadPointer(c + OffC_D, out d)) return "读取播放器指针失败";
+                if (!ReadPointer(d, out e)) return "读取播放器指针失败";
+                if (!ReadPointer(e + OffE_Q, out q)) return "读取播放器指针失败";
+                if (!ReadPointer(q + OffQ_M, out m)) return "读取播放器指针失败";
+                if (!ReadPointer(m + OffM_R, out r)) return "读取播放器指针失败";
+
+                int durationUnits;
+                if (!ReadInt32(r + OffR_Duration, out durationUnits)) return "读取歌曲时长失败";
+                double durationMs = durationUnits * 10.0;
+                if (durationMs < 1000) return "当前没有有效播放歌曲";
+
+                double clamped = positionMs;
+                if (double.IsNaN(clamped) || clamped < 0) clamped = 0;
+                if (clamped > durationMs) clamped = durationMs;
+                long targetTicks = (long)Math.Round(clamped * 10000.0);
+
+                long g, h, hVt, method;
+                if (!ReadPointer((long)_kugouBase + RvaSeekSingleton, out g)) return "读取音频引擎失败";
+                if (!ReadPointer(g + OffG_H, out h)) return "读取音频引擎失败";
+                byte[] vtBuf = new byte[8];
+                IntPtr read;
+                if (!ReadProcessMemory(_hProcess, (IntPtr)h, vtBuf, 8, out read) || (long)read != 8) return "读取音频引擎失败";
+                hVt = BitConverter.ToInt64(vtBuf, 0);
+                if (!IsUserPointer(hVt)) return "读取音频引擎失败";
+                byte[] mBuf = new byte[8];
+                if (!ReadProcessMemory(_hProcess, (IntPtr)(hVt + OffH_SeekMethod), mBuf, 8, out read) || (long)read != 8)
+                    return "读取跳转方法失败";
+                method = BitConverter.ToInt64(mBuf, 0);
+                if (!IsUserPointer(method)) return "读取跳转方法失败";
+
+                // 组装小型 shellcode：
+                // sub rsp,0x28; mov rcx,H; mov rdx,targetTicks; mov rax,method; call rax;
+                // 延迟循环（让酷狗异步 seek 任务完成，期间保持线程栈有效）; add rsp,0x28; xor eax,eax; ret
+                using (var ms = new MemoryStream())
+                {
+                    ms.Write(new byte[] { 0x48, 0x83, 0xEC, 0x28 }, 0, 4);
+                    ms.Write(new byte[] { 0x48, 0xB9 }, 0, 2);
+                    ms.Write(BitConverter.GetBytes(h), 0, 8);
+                    ms.Write(new byte[] { 0x48, 0xBA }, 0, 2);
+                    ms.Write(BitConverter.GetBytes(targetTicks), 0, 8);
+                    ms.Write(new byte[] { 0x48, 0xB8 }, 0, 2);
+                    ms.Write(BitConverter.GetBytes(method), 0, 8);
+                    ms.Write(new byte[] { 0xFF, 0xD0 }, 0, 2); // call rax
+                    // 延迟循环约 0.5s：mov rcx, 0x80000000; dec rcx; jnz -5
+                    ms.Write(new byte[] { 0x48, 0xB9 }, 0, 2);
+                    ms.Write(BitConverter.GetBytes((long)0x80000000), 0, 8);
+                    ms.Write(new byte[] { 0x48, 0xFF, 0xC9, 0x75, 0xFB }, 0, 5);
+                    ms.Write(new byte[] { 0x48, 0x83, 0xC4, 0x28, 0x31, 0xC0, 0xC3 }, 0, 7);
+                    byte[] stub = ms.ToArray();
+
+                    const uint MEM_COMMIT_RESERVE = 0x3000;
+                    const uint PAGE_EXECUTE_READWRITE = 0x40;
+                    const uint MEM_RELEASE = 0x8000;
+                    IntPtr remote = VirtualAllocEx(_hProcess, IntPtr.Zero, (UIntPtr)stub.Length, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE);
+                    if (remote == IntPtr.Zero) return "分配远程内存失败（错误 " + Marshal.GetLastWin32Error() + "）";
+                    try
+                    {
+                        IntPtr written;
+                        if (!WriteProcessMemory(_hProcess, remote, stub, stub.Length, out written) || (long)written != stub.Length)
+                            return "写入远程调用代码失败";
+
+                        uint threadId;
+                        IntPtr thread = CreateRemoteThread(_hProcess, IntPtr.Zero, UIntPtr.Zero, remote, IntPtr.Zero, 0, out threadId);
+                        if (thread == IntPtr.Zero) return "创建远程调用线程失败（错误 " + Marshal.GetLastWin32Error() + "）";
+                        try
+                        {
+                            uint wait = WaitForSingleObject(thread, 4000);
+                            if (wait != 0) return "酷狗跳转调用超时";
+                            uint code;
+                            if (GetExitCodeThread(thread, out code) && code != 0)
+                                return "酷狗跳转调用异常（0x" + code.ToString("X8") + "）";
+                            return null;
+                        }
+                        finally
+                        {
+                            CloseHandle(thread);
+                        }
+                    }
+                    finally
+                    {
+                        VirtualFreeEx(_hProcess, remote, UIntPtr.Zero, MEM_RELEASE);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                return "跳转失败: " + ex.Message;
+            }
         }
     }
 }

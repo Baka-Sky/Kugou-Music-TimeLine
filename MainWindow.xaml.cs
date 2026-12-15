@@ -16,6 +16,7 @@ namespace KugouTimeline
 
         private readonly KugouCdpClient _client = new KugouCdpClient(DebugPort);
         private readonly KugouMemoryReader _memory = new KugouMemoryReader();
+        private readonly SmtcMetadataReader _smtc = new SmtcMetadataReader();
         private readonly DispatcherTimer _renderTimer = new DispatcherTimer(DispatcherPriority.Render);
 
         private bool _closing;
@@ -40,6 +41,9 @@ namespace KugouTimeline
         private long _lastRenderSw;
         private double _seekTargetMs = double.NaN;
         private long _seekExpireSw;
+        private bool _smtcBusy;
+        private long _lastSmtcQuerySw;
+        private string _lastSmtcKey = "";
 
         public MainWindow()
         {
@@ -103,6 +107,7 @@ namespace KugouTimeline
                         {
                             ApplyMemorySnapshot(mem);
                             SetConnectedUi(true, "已连接 · 无参数模式");
+                            await TryRefreshSmtcAsync();
                             await Task.Delay(25);
                         }
                         else
@@ -119,6 +124,9 @@ namespace KugouTimeline
                     {
                         _memoryMode = true;
                         _hasState = false;
+                        _lastSmtcKey = "";
+                        _lastSmtcQuerySw = 0;
+                        _smtc.ResetCache();
                         SetModeUi(true);
                         SetConnectedUi(true, "已连接 · 无参数模式");
 
@@ -174,6 +182,15 @@ namespace KugouTimeline
         private void ApplyMemorySnapshot(MemoryPlaybackState mem)
         {
             string fileName = !string.IsNullOrEmpty(mem.FileName) ? mem.FileName : _currentName;
+            bool nameChanged = !string.Equals(fileName, _currentName, StringComparison.Ordinal);
+            if (nameChanged)
+            {
+                _smtc.ResetCache();
+                _lastSmtcKey = "";
+                _lastSmtcQuerySw = 0;
+                ClearCoverPlaceholder();
+            }
+
             var snap = new PlaybackSnapshot
             {
                 Available = mem.Available,
@@ -187,11 +204,64 @@ namespace KugouTimeline
             ApplySnapshot(snap);
         }
 
+        private async Task TryRefreshSmtcAsync()
+        {
+            if (_smtcBusy || !_memoryMode) return;
+            long nowSw = Stopwatch.GetTimestamp();
+            if (_lastSmtcQuerySw != 0 && nowSw - _lastSmtcQuerySw < Stopwatch.Frequency / 2) return;
+            _lastSmtcQuerySw = nowSw;
+            _smtcBusy = true;
+            try
+            {
+                SmtcMediaInfo info = await _smtc.GetAsync();
+                if (!_memoryMode || info == null || !info.Available) return;
+                string key = info.Title + "|" + info.Artist;
+                if (!info.Changed && key == _lastSmtcKey) return;
+                _lastSmtcKey = key;
+                if (info.Thumbnail != null && info.Thumbnail.Length > 0)
+                    SetCoverBytes(info.Thumbnail);
+                else
+                    ClearCoverPlaceholder();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _smtcBusy = false;
+            }
+        }
+
+        private void SetCoverBytes(byte[] bytes)
+        {
+            try
+            {
+                var bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+                bitmap.DecodePixelWidth = 184;
+                bitmap.StreamSource = new MemoryStream(bytes);
+                bitmap.EndInit();
+                bitmap.Freeze();
+                CoverBox.Background = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
+            }
+            catch (Exception)
+            {
+                ClearCoverPlaceholder();
+            }
+        }
+
+        private void ClearCoverPlaceholder()
+        {
+            CoverBox.Background = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x35));
+        }
+
         private void SetModeUi(bool memoryMode)
         {
             RestartButton.Visibility = Visibility.Collapsed;
             if (memoryMode)
-                HintText.Text = "无参数模式：直接读取酷狗进程数据，无需任何启动参数；在酷狗中播放/拖动进度条会实时同步。点击本程序时间轴跳转需以调试端口模式启动酷狗。";
+                HintText.Text = "无参数模式：直接读取酷狗进程数据，无需任何启动参数；在酷狗中播放/拖动进度条会实时同步，点击或拖动本程序时间轴可跳转进度。";
             else
                 HintText.Text = "等待酷狗启动…（自动识别，无需启动参数）。启动酷狗并播放任意歌曲后，此界面会自动显示实时时间。";
         }
@@ -430,9 +500,10 @@ namespace KugouTimeline
         private async void Timeline_SeekRequested(object sender, double ms)
         {
             if (_durationMs <= 0) return;
-            if (!_client.IsConnected)
+            bool cdpOk = _client.IsConnected;
+            if (!cdpOk && !_memoryMode)
             {
-                ClickedText.Text = "无参数只读模式不支持跳转";
+                ClickedText.Text = "尚未连接酷狗，暂不支持跳转";
                 Timeline.CancelClickMarker();
                 Timeline.PositionMs = _lastShownMs;
                 return;
@@ -461,6 +532,23 @@ namespace KugouTimeline
             CurrentTimeText.Text = TimeFormat.FormatMs(target);
             Timeline.PositionMs = target;
             ClickedText.Text = "已跳转到 " + TimeFormat.FormatMs(target);
+
+            if (!cdpOk)
+            {
+                // 无参数模式：调用酷狗自身 seek 方法（后台线程执行，避免阻塞界面）
+                string err = null;
+                bool ok = await Task.Run(() =>
+                {
+                    err = _memory.Seek(target);
+                    return err == null;
+                });
+                if (!ok)
+                {
+                    _seekTargetMs = double.NaN;
+                    ClickedText.Text = "跳转失败: " + (err ?? "未知错误");
+                }
+                return;
+            }
 
             try
             {
