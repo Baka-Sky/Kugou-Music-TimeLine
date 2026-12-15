@@ -34,6 +34,8 @@ namespace KugouTimeline
         private long _anchorSw;
         private long _lastRawTicks = -1;
         private double _lastShownMs;
+        private bool _displayInit;
+        private long _lastRenderSw;
         private double _seekTargetMs = double.NaN;
         private long _seekExpireSw;
 
@@ -171,13 +173,16 @@ namespace KugouTimeline
             {
                 _anchorRawMs = rawMs;
                 _anchorSw = nowSw;
-                // 换歌/首次同步直接重置；跳转同步时若实际位置只落后一点，保留已显示位置避免向后抽搐
-                if (songChanged || _lastRawTicks < 0 || rawMs >= _lastShownMs || _lastShownMs - rawMs > 300)
-                    _lastShownMs = rawMs;
+                if (songChanged || _lastRawTicks < 0)
+                {
+                    // 换歌/首次同步：下一帧直接定位
+                    _displayInit = false;
+                    _lastRenderSw = 0;
+                }
             }
             else if (rawChanged)
             {
-                // 每次拿到新原始进度重新锚定，渲染阶段用单调保护消除回跳
+                // 每次拿到新原始进度重新锚定，渲染阶段做平滑追平
                 _anchorRawMs = rawMs;
                 _anchorSw = nowSw;
             }
@@ -191,16 +196,44 @@ namespace KugouTimeline
             if (!_hasSong) return;
 
             long nowSw = Stopwatch.GetTimestamp();
+            double dtMs = _lastRenderSw == 0 ? 0 : (nowSw - _lastRenderSw) * 1000.0 / Stopwatch.Frequency;
+            if (dtMs < 0) dtMs = 0;
+            if (dtMs > 200) dtMs = 200;
+            _lastRenderSw = nowSw;
+
             double ms;
             if (_isPlaying)
             {
-                ms = _anchorRawMs + (nowSw - _anchorSw) * 1000.0 / Stopwatch.Frequency;
-                if (ms < _lastShownMs && _lastShownMs - ms < 250)
-                    ms = _lastShownMs;
+                double desired = _anchorRawMs + (nowSw - _anchorSw) * 1000.0 / Stopwatch.Frequency;
+                if (!_displayInit)
+                {
+                    ms = desired;
+                    _displayInit = true;
+                }
+                else
+                {
+                    double predicted = _lastShownMs + dtMs;
+                    double gap = desired - predicted;
+                    if (Math.Abs(gap) > 500)
+                    {
+                        // 大幅跳变（换歌/外部跳转）直接定位
+                        ms = desired;
+                    }
+                    else
+                    {
+                        // 小幅偏差平滑追平：最多以 1.5 倍速追/0.5 倍速等，避免界面瞬间跳动
+                        double maxCorr = dtMs * 0.5;
+                        double corr = gap;
+                        if (corr > maxCorr) corr = maxCorr;
+                        else if (corr < -maxCorr) corr = -maxCorr;
+                        ms = predicted + corr;
+                    }
+                }
             }
             else
             {
                 ms = _anchorRawMs;
+                _displayInit = true;
             }
 
             if (ms < 0) ms = 0;
@@ -265,6 +298,8 @@ namespace KugouTimeline
             _durationMs = 0;
             _lastShownMs = 0;
             _anchorRawMs = 0;
+            _displayInit = false;
+            _lastRenderSw = 0;
             _seekTargetMs = double.NaN;
 
             TitleText.Text = "等待酷狗播放…";
@@ -315,6 +350,8 @@ namespace KugouTimeline
             _anchorRawMs = target;
             _anchorSw = nowSw;
             _lastShownMs = target;
+            _displayInit = true;
+            _lastRenderSw = nowSw;
             _seekTargetMs = target;
             _seekExpireSw = nowSw + Stopwatch.Frequency * 2;
             CurrentTimeText.Text = TimeFormat.FormatMs(target);
