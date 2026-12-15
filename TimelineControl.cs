@@ -72,6 +72,12 @@ namespace KugouTimeline
             InvalidateVisual();
         }
 
+        public void CancelClickMarker()
+        {
+            _clickedMs = null;
+            InvalidateVisual();
+        }
+
         protected override void OnRender(DrawingContext dc)
         {
             double width = ActualWidth;

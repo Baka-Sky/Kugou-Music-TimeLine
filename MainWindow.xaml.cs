@@ -15,12 +15,14 @@ namespace KugouTimeline
         private const int DebugPort = KugouCdpClient.DefaultPort;
 
         private readonly KugouCdpClient _client = new KugouCdpClient(DebugPort);
+        private readonly KugouMemoryReader _memory = new KugouMemoryReader();
         private readonly DispatcherTimer _renderTimer = new DispatcherTimer(DispatcherPriority.Render);
 
         private bool _closing;
         private volatile bool _restartRequested;
         private bool _busy;
         private long _restartGraceUntil;
+        private bool _memoryMode;
 
         // 歌曲与进度状态（仅在 UI 线程访问）
         private bool _hasState;
@@ -57,6 +59,7 @@ namespace KugouTimeline
             _closing = true;
             _renderTimer.Stop();
             _client.Dispose();
+            _memory.Dispose();
         }
 
         private async Task RunLoopAsync()
@@ -72,38 +75,125 @@ namespace KugouTimeline
                         continue;
                     }
 
-                    if (!_client.IsConnected)
+                    // 1. CDP 调试端口模式（可选，仅当酷狗带 --remote_debug_port 启动）
+                    if (_client.IsConnected)
                     {
-                        SetConnectedUi(false, Stopwatch.GetTimestamp() < _restartGraceUntil
-                            ? "正在等待酷狗就绪…"
-                            : "正在连接酷狗…");
+                        PlaybackSnapshot snapshot = await _client.GetPlaybackAsync();
+                        ApplySnapshot(snapshot);
+                        await Task.Delay(25);
+                        continue;
+                    }
 
-                        bool ok = await _client.TryConnectAsync();
-                        if (!ok)
+                    // 2. 无参数模式：直接读取酷狗进程内存
+                    if (_memoryMode)
+                    {
+                        if (!_memory.IsConnected)
                         {
-                            SetConnectedUi(false, Stopwatch.GetTimestamp() < _restartGraceUntil
-                                ? "正在等待酷狗就绪…"
-                                : (_client.LastError ?? "未检测到酷狗调试端口"));
-                            await Task.Delay(900);
+                            _memory.Dispose();
+                            _memoryMode = false;
+                            ResetPlaybackUi();
+                            SetModeUi(false);
+                            SetConnectedUi(false, "等待酷狗启动…（自动读取，无需参数）");
+                            await Task.Delay(500);
                             continue;
                         }
 
-                        _hasState = false;
-                        SetConnectedUi(true, "已连接 · 酷狗 v" + _client.KugouVersion);
+                        MemoryPlaybackState mem;
+                        if (_memory.TryRead(out mem) && mem.Available)
+                        {
+                            ApplyMemorySnapshot(mem);
+                            SetConnectedUi(true, "已连接 · 无参数模式");
+                            await Task.Delay(25);
+                        }
+                        else
+                        {
+                            ResetPlaybackUi();
+                            SetConnectedUi(true, "已连接 · 无参数模式（等待播放…）");
+                            await Task.Delay(150);
+                        }
+                        continue;
                     }
 
-                    PlaybackSnapshot snapshot = await _client.GetPlaybackAsync();
-                    ApplySnapshot(snapshot);
-                    await Task.Delay(25);
+                    // 3. 尝试连接：优先无参数内存模式
+                    if (_memory.TryConnect())
+                    {
+                        _memoryMode = true;
+                        _hasState = false;
+                        SetModeUi(true);
+                        SetConnectedUi(true, "已连接 · 无参数模式");
+
+                        MemoryPlaybackState mem;
+                        if (_memory.TryRead(out mem) && mem.Available)
+                            ApplyMemorySnapshot(mem);
+                        else
+                            ResetPlaybackUi();
+
+                        await Task.Delay(25);
+                        continue;
+                    }
+
+                    // 4. 退回 CDP 调试模式（如果酷狗碰巧手动开了调试端口）
+                    if (await _client.TryConnectAsync())
+                    {
+                        _hasState = false;
+                        SetModeUi(false);
+                        RestartButton.Visibility = Visibility.Visible;
+                        HintText.Text = "在酷狗中播放或拖动进度条，此界面会同步当前时间；点击或拖动本程序时间轴可直接跳转酷狗播放进度。若提示未检测到调试端口，请点击右上角「重启酷狗并连接」。";
+                        SetConnectedUi(true, "已连接 · 酷狗 v" + _client.KugouVersion);
+                        PlaybackSnapshot snapshot = await _client.GetPlaybackAsync();
+                        ApplySnapshot(snapshot);
+                        await Task.Delay(25);
+                        continue;
+                    }
+
+                    if (_hasSong)
+                    {
+                        _isPlaying = false;
+                        _hasState = false;
+                    }
+                    SetModeUi(false);
+                    SetConnectedUi(false, "等待酷狗启动…（自动读取，无需参数）");
+                    await Task.Delay(600);
                 }
                 catch (Exception)
                 {
                     _isPlaying = false;
                     _client.Disconnect();
+                    if (_memoryMode)
+                    {
+                        _memory.Dispose();
+                        _memoryMode = false;
+                    }
+                    ResetPlaybackUi();
                     SetConnectedUi(false, "连接断开，正在重连…");
                     await Task.Delay(500);
                 }
             }
+        }
+
+        private void ApplyMemorySnapshot(MemoryPlaybackState mem)
+        {
+            string fileName = !string.IsNullOrEmpty(mem.FileName) ? mem.FileName : _currentName;
+            var snap = new PlaybackSnapshot
+            {
+                Available = mem.Available,
+                FileName = fileName,
+                Hash = "mem:" + fileName,
+                CoverUrl = "",
+                PlayStatus = mem.IsPlaying ? "playing" : "paused",
+                DurationMs = mem.DurationMs,
+                ProgressTicks100Ns = mem.ProgressTicks100Ns
+            };
+            ApplySnapshot(snap);
+        }
+
+        private void SetModeUi(bool memoryMode)
+        {
+            RestartButton.Visibility = Visibility.Collapsed;
+            if (memoryMode)
+                HintText.Text = "无参数模式：直接读取酷狗进程数据，无需任何启动参数；在酷狗中播放/拖动进度条会实时同步。点击本程序时间轴跳转需以调试端口模式启动酷狗。";
+            else
+                HintText.Text = "等待酷狗启动…（自动识别，无需启动参数）。启动酷狗并播放任意歌曲后，此界面会自动显示实时时间。";
         }
 
         private void ApplySnapshot(PlaybackSnapshot snap)
@@ -339,7 +429,14 @@ namespace KugouTimeline
 
         private async void Timeline_SeekRequested(object sender, double ms)
         {
-            if (!_client.IsConnected || _durationMs <= 0) return;
+            if (_durationMs <= 0) return;
+            if (!_client.IsConnected)
+            {
+                ClickedText.Text = "无参数只读模式不支持跳转";
+                Timeline.CancelClickMarker();
+                Timeline.PositionMs = _lastShownMs;
+                return;
+            }
 
             double target = ms;
             if (target < 0) target = 0;
