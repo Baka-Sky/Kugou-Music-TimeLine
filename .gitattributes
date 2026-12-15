@@ -1,0 +1,7 @@
+*.cpp linguist-language=C++
+*.h linguist-language=C++
+*.idl linguist-language=C++
+*.xaml linguist-language=XAML
+*.ttf binary
+*.mp4 binary
+*.png binary
