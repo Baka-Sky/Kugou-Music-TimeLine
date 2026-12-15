@@ -10,6 +10,7 @@
 
 ## 目录
 
+- [演示视频](#演示视频)
 - [功能](#功能)
 - [为什么常规手段拿不到时间轴](#为什么常规手段拿不到时间轴)
 - [本项目是如何获取的](#本项目是如何获取的)
@@ -21,6 +22,19 @@
 - [项目结构](#项目结构)
 - [已知限制与注意事项](#已知限制与注意事项)
 - [版权与免责声明](#版权与免责声明)
+
+---
+
+## 演示视频
+
+<video controls width="780" poster="docs/screenshot.png">
+  <source src="docs/demo.mp4" type="video/mp4" />
+  你的浏览器不支持 video 标签，请[点击观看演示视频](docs/demo.mp4)。
+</video>
+
+[▶ 点击观看 / 下载演示视频（docs/demo.mp4，约 53 秒，1080p60）](docs/demo.mp4)
+
+> 如果当前页面无法内嵌播放，可点击上方链接或打开[原始视频直链](https://github.com/Baka-Sky/Kugou-Music-TimeLine/raw/main/docs/demo.mp4)。
 
 ---
 
@@ -482,7 +496,9 @@ KugouTimeline/
 ├─ TimeFormat.cs                   # 毫秒/时长格式化
 ├─ KugouTimeline.csproj            # net481 WPF 项目文件
 ├─ README.md
-└─ docs/screenshot.png
+└─ docs/
+   ├─ screenshot.png
+   └─ demo.mp4                   # 演示视频（约 53 秒）
 ```
 
 ---
