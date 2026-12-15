@@ -12,8 +12,11 @@
             <SolidColorBrush x:Key="TextSecondaryBrush" Color="#8B93A1" />
             <SolidColorBrush x:Key="AccentBrush" Color="#34D399" />
 
+            <FontFamily x:Key="HarmonyFont">ms-appx:///Fonts/HarmonyOS_Sans_SC_Regular.ttf#HarmonyOS Sans SC</FontFamily>
+            <FontFamily x:Key="HarmonyFontBold">ms-appx:///Fonts/HarmonyOS_Sans_SC_Bold.ttf#HarmonyOS Sans SC</FontFamily>
+
             <Style TargetType="TextBlock">
-                <Setter Property="FontFamily" Value="Microsoft YaHei UI" />
+                <Setter Property="FontFamily" Value="{StaticResource HarmonyFont}" />
                 <Setter Property="Foreground" Value="#F3F5F7" />
             </Style>
 
@@ -25,7 +28,7 @@
                 <Setter Property="CornerRadius" Value="8" />
                 <Setter Property="Padding" Value="14,7,14,7" />
                 <Setter Property="FontSize" Value="12" />
-                <Setter Property="FontFamily" Value="Microsoft YaHei UI" />
+                <Setter Property="FontFamily" Value="{StaticResource HarmonyFont}" />
             </Style>
         </ResourceDictionary>
     </Application.Resources>

@@ -76,7 +76,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>windowsapp.lib;psapi.lib;winhttp.lib;shell32.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;psapi.lib;winhttp.lib;shell32.lib;dwmapi.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -103,6 +103,8 @@
     <ClInclude Include="KugouCdpClient.h" />
     <ClInclude Include="KugouMemoryReader.h" />
     <ClInclude Include="SmtcMetadataReader.h" />
+    <ClInclude Include="LyricsFetcher.h" />
+    <ClInclude Include="BpmDetector.h" />
     <ClInclude Include="App.xaml.h">
       <DependentUpon>App.xaml</DependentUpon>
     </ClInclude>
@@ -122,6 +124,8 @@
     <ClCompile Include="KugouCdpClient.cpp" />
     <ClCompile Include="KugouMemoryReader.cpp" />
     <ClCompile Include="SmtcMetadataReader.cpp" />
+    <ClCompile Include="LyricsFetcher.cpp" />
+    <ClCompile Include="BpmDetector.cpp" />
     <ClCompile Include="App.xaml.cpp">
       <DependentUpon>App.xaml</DependentUpon>
     </ClCompile>
@@ -136,4 +140,8 @@
     </Midl>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CopyFonts" AfterTargets="Build">
+    <Copy SourceFiles="Fonts\HarmonyOS_Sans_SC_Regular.ttf;Fonts\HarmonyOS_Sans_SC_Medium.ttf;Fonts\HarmonyOS_Sans_SC_Bold.ttf;Fonts\LICENSE.txt"
+          DestinationFolder="$(TargetDir)Fonts" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

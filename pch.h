@@ -13,10 +13,14 @@
 #include <winhttp.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <ksmedia.h>
 
 #undef GetCurrentTime
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -34,6 +38,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <winrt/Windows.Foundation.h>
@@ -41,8 +46,10 @@
 #include <winrt/Windows.ApplicationModel.Activation.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.Storage.Compression.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Networking.h>

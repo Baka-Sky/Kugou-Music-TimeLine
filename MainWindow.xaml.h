@@ -4,6 +4,8 @@
 #include "KugouCdpClient.h"
 #include "KugouMemoryReader.h"
 #include "SmtcMetadataReader.h"
+#include "LyricsFetcher.h"
+#include "BpmDetector.h"
 
 namespace winrt::KugouTimeline::implementation
 {
@@ -77,14 +79,44 @@ namespace winrt::KugouTimeline::implementation
         void ResetTimeline();
         void CancelClickMarker();
 
+        // ---- 歌词 ----
+        void LyricWorkerMain();
+        void RequestLyrics(const std::wstring& title, const std::wstring& artist, double durationMs,
+            const std::wstring& fileName);
+        void BeginLyricsLoading();
+        void ApplyLyricsResult(const KugouCore::LyricFetchResult& result);
+        void ResetLyricsUi();
+        void ShowLyricMessage(const std::wstring& message);
+        void RebuildLyricLineVisual();
+        void UpdateLyricsForTime(double ms);
+        void OnLyricCanvasSizeChanged(winrt::Windows::Foundation::IInspectable const& sender,
+            winrt::Microsoft::UI::Xaml::SizeChangedEventArgs const& e);
+
+        // ---- BPM 检测 ----
+        void UpdateBpmUi(double bpm);
+
+        KugouCore::BpmDetector bpm_;
+        bool bpmStarted_ = false;
         KugouCore::KugouCdpClient cdp_{ KugouCore::KugouCdpClient::DefaultPort };
         KugouCore::KugouMemoryReader memory_;
         KugouCore::SmtcMetadataReader smtc_;
         winrt::Microsoft::UI::Dispatching::DispatcherQueue uiQueue_{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer renderTimer_{ nullptr };
         std::thread worker_;
+        std::thread lyricWorker_;
         std::mutex sleepMutex_;
         std::condition_variable sleepCv_;
+        std::mutex lyricMutex_;
+        std::condition_variable lyricCv_;
+        struct LyricRequest
+        {
+            std::wstring title;
+            std::wstring artist;
+            std::wstring fileName;
+            double durationMs = 0.0;
+        };
+        std::optional<LyricRequest> pendingLyric_;
+        std::atomic<int> lyricGeneration_{ 0 };
         std::atomic<bool> closing_{ false };
         std::atomic<bool> restartRequested_{ false };
         std::atomic<bool> busy_{ false };
@@ -118,6 +150,19 @@ namespace winrt::KugouTimeline::implementation
         std::optional<double> hoverMs_;
         std::optional<double> clickedMs_;
         bool dragging_ = false;
+
+        // 歌词状态（仅在 UI 线程访问）
+        std::vector<KugouCore::LyricLine> lyricLines_;
+        std::wstring lyricMessage_;
+        int displayedLyricLine_ = -1;
+        std::vector<winrt::Microsoft::UI::Xaml::Controls::TextBlock> lyricBlocks_;
+        std::vector<double> lyricSyllableCenters_;
+        std::vector<int> lyricSyllableStates_;
+        double lyricLayoutWidth_ = 0.0;
+        double lyricArrowTop_ = 0.0;
+        winrt::Microsoft::UI::Xaml::Controls::TextBlock lyricArrow_{ nullptr };
+        winrt::Microsoft::UI::Xaml::Media::LinearGradientBrush lyricActiveBrush_{ nullptr };
+        int lyricActiveBlockIndex_ = -1;
     };
 }
 

@@ -160,7 +160,7 @@ namespace winrt::KugouTimeline::implementation
             const UINT dpi = GetDpiForWindow(hwnd_);
             const float scale = dpi ? static_cast<float>(dpi) / 96.0f : 1.0f;
             const int w = static_cast<int>(780 * scale);
-            const int h = static_cast<int>(500 * scale);
+            const int h = static_cast<int>(720 * scale);
             SetWindowPos(hwnd_, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
 
             RECT rc{};
@@ -190,12 +190,14 @@ namespace winrt::KugouTimeline::implementation
         TimelineHost().PointerReleased({ this, &MainWindow::OnTimelinePointerReleased });
         TimelineHost().PointerCaptureLost({ this, &MainWindow::OnTimelinePointerCaptureLost });
         TimelineHost().PointerCanceled({ this, &MainWindow::OnTimelinePointerCanceled });
+        LyricCanvas().SizeChanged({ this, &MainWindow::OnLyricCanvasSizeChanged });
 
         renderTimer_ = uiQueue_.CreateTimer();
         renderTimer_.Interval(std::chrono::milliseconds(16));
         renderTimer_.Tick({ this, &MainWindow::OnRenderTick });
         renderTimer_.Start();
 
+        ShowLyricMessage(L"等待播放…");
         LayoutTimeline();
     }
 
@@ -213,6 +215,16 @@ namespace winrt::KugouTimeline::implementation
     {
         if (!worker_.joinable())
             worker_ = std::thread([this] { WorkerMain(); });
+        if (!lyricWorker_.joinable())
+            lyricWorker_ = std::thread([this] { LyricWorkerMain(); });
+        if (!bpmStarted_)
+        {
+            bpmStarted_ = true;
+            bpm_.Start([this](double bpm)
+            {
+                PostToUi([this, bpm]() { UpdateBpmUi(bpm); });
+            });
+        }
     }
 
     void MainWindow::OnWindowClosed(IInspectable const&, WindowEventArgs const&)
@@ -222,11 +234,14 @@ namespace winrt::KugouTimeline::implementation
             closing_ = true;
         }
         sleepCv_.notify_all();
+        lyricCv_.notify_all();
         if (renderTimer_)
         {
             try { renderTimer_.Stop(); } catch (...) {}
         }
+        bpm_.Stop();
         if (worker_.joinable()) worker_.join();
+        if (lyricWorker_.joinable()) lyricWorker_.join();
         memory_.Dispose();
         cdp_.Disconnect();
     }
@@ -275,12 +290,39 @@ namespace winrt::KugouTimeline::implementation
         std::optional<bool> smtcPlaying;
         bool smtcBusy = false;
         bool memoryMode = false;
+        std::wstring lastSmtcTitle;
+        std::wstring lastSmtcArtist;
+        std::wstring lastLyricKey;
+
+        auto splitSongName = [](const std::wstring& fileName, std::wstring& title, std::wstring& artist)
+        {
+            artist.clear();
+            title = Trim(fileName);
+            size_t sep = fileName.find(L" - ");
+            if (sep != std::wstring::npos && sep > 0)
+            {
+                artist = Trim(fileName.substr(0, sep));
+                title = Trim(fileName.substr(sep + 3));
+            }
+        };
+
+        auto maybeRequestLyrics = [&](const std::wstring& title, const std::wstring& artist,
+            double durationMs, const std::wstring& fileName)
+        {
+            if (title.empty()) return;
+            std::wstring key = ToLower(title) + L"|" + ToLower(artist);
+            if (key == lastLyricKey) return;
+            lastLyricKey = key;
+            RequestLyrics(title, artist, durationMs, fileName);
+        };
 
         auto resetSmtcState = [&]()
         {
             smtc_.ResetCache();
             lastSmtcQueryQpc = 0;
             lastSmtcKey.clear();
+            lastSmtcTitle.clear();
+            lastSmtcArtist.clear();
             smtcPlaying.reset();
         };
 
@@ -307,6 +349,8 @@ namespace winrt::KugouTimeline::implementation
                     if (info.isPlaying.has_value()) smtcPlaying = info.isPlaying;
                     if (info.available)
                     {
+                        lastSmtcTitle = info.title;
+                        lastSmtcArtist = info.artist;
                         std::wstring key = info.title + L"|" + info.artist;
                         if (info.changed || key != lastSmtcKey)
                         {
@@ -323,6 +367,15 @@ namespace winrt::KugouTimeline::implementation
                         }
                     }
                 }
+            }
+
+            if (mem.available)
+            {
+                std::wstring fileTitle, fileArtist;
+                splitSongName(fileName, fileTitle, fileArtist);
+                std::wstring lyricTitle = !lastSmtcTitle.empty() ? lastSmtcTitle : fileTitle;
+                std::wstring lyricArtist = !lastSmtcArtist.empty() ? lastSmtcArtist : fileArtist;
+                maybeRequestLyrics(lyricTitle, lyricArtist, mem.durationMs, fileName);
             }
 
             workerCurrentName = fileName;
@@ -380,6 +433,12 @@ namespace winrt::KugouTimeline::implementation
                 if (cdp_.IsConnected())
                 {
                     PlaybackSnapshot snap = cdp_.GetPlayback();
+                    if (snap.available)
+                    {
+                        std::wstring lyricTitle, lyricArtist;
+                        splitSongName(snap.fileName, lyricTitle, lyricArtist);
+                        maybeRequestLyrics(lyricTitle, lyricArtist, snap.durationMs, snap.fileName);
+                    }
                     PostToUi([this, snap]()
                     {
                         cdpConnectedUi_ = true;
@@ -397,6 +456,9 @@ namespace winrt::KugouTimeline::implementation
                     {
                         memory_.Dispose();
                         memoryMode = false;
+                        lastLyricKey.clear();
+                        lastSmtcTitle.clear();
+                        lastSmtcArtist.clear();
                         PostToUi([this]()
                         {
                             ResetPlaybackUi();
@@ -444,6 +506,7 @@ namespace winrt::KugouTimeline::implementation
                 {
                     memoryMode = true;
                     resetSmtcState();
+                    lastLyricKey.clear();
                     workerCurrentName.clear();
 
                     MemoryPlaybackState firstMem;
@@ -501,6 +564,9 @@ namespace winrt::KugouTimeline::implementation
                     continue;
                 }
 
+                lastLyricKey.clear();
+                lastSmtcTitle.clear();
+                lastSmtcArtist.clear();
                 PostToUi([this]()
                 {
                     if (hasSong_) isPlaying_ = false;
@@ -520,6 +586,9 @@ namespace winrt::KugouTimeline::implementation
                     memory_.Dispose();
                     memoryMode = false;
                 }
+                lastLyricKey.clear();
+                lastSmtcTitle.clear();
+                lastSmtcArtist.clear();
                 PostToUi([this]()
                 {
                     isPlaying_ = false;
@@ -632,6 +701,7 @@ namespace winrt::KugouTimeline::implementation
         lastShownMs_ = ms;
         CurrentTimeText().Text(Hstr(FormatMs(ms)));
         timelinePositionMs_ = ms;
+        UpdateLyricsForTime(ms);
         LayoutTimeline();
     }
 
@@ -785,6 +855,7 @@ namespace winrt::KugouTimeline::implementation
         CurrentTimeText().Text(Hstr(FormatMs(0)));
         TotalTimeText().Text(L"/ 00:00.000");
         ResetTimeline();
+        ResetLyricsUi();
         if (!lastCoverUrl_.empty())
         {
             lastCoverUrl_.clear();
@@ -1097,6 +1168,7 @@ namespace winrt::KugouTimeline::implementation
         seekExpireQpc_ = now + QpcFrequency() * 2;
         CurrentTimeText().Text(Hstr(FormatMs(target)));
         timelinePositionMs_ = target;
+        UpdateLyricsForTime(target);
         LayoutTimeline();
         ClickedText().Text(Hstr(std::wstring(L"已跳转到 ") + FormatMs(target)));
 
@@ -1104,6 +1176,435 @@ namespace winrt::KugouTimeline::implementation
         {
             std::lock_guard<std::mutex> lock(seekMutex_);
             pendingSeek_ = req;
+        }
+    }
+
+    // ---- 歌词获取与渲染 ----
+
+    void MainWindow::RequestLyrics(const std::wstring& title, const std::wstring& artist, double durationMs,
+        const std::wstring& fileName)
+    {
+        int gen = ++lyricGeneration_;
+        {
+            std::lock_guard<std::mutex> lock(lyricMutex_);
+            pendingLyric_ = LyricRequest{ title, artist, fileName, durationMs };
+        }
+        lyricCv_.notify_all();
+        PostToUi([this, gen]()
+        {
+            if (gen != lyricGeneration_.load(std::memory_order_relaxed)) return;
+            BeginLyricsLoading();
+        });
+    }
+
+    void MainWindow::LyricWorkerMain()
+    {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+
+        for (;;)
+        {
+            LyricRequest req;
+            int gen = 0;
+            {
+                std::unique_lock<std::mutex> lock(lyricMutex_);
+                lyricCv_.wait(lock, [this]() { return closing_.load() || pendingLyric_.has_value(); });
+                if (closing_.load()) break;
+                req = std::move(*pendingLyric_);
+                pendingLyric_.reset();
+                gen = lyricGeneration_.load(std::memory_order_relaxed);
+            }
+
+            KugouCore::LyricFetchResult result;
+            try
+            {
+                result = KugouCore::FetchKugouLyrics(req.title, req.artist, req.durationMs);
+            }
+            catch (...)
+            {
+                result.ok = false;
+                result.error = L"歌词获取失败";
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(lyricMutex_);
+                if (closing_.load()) break;
+                if (pendingLyric_.has_value()) continue; // 有更新的请求，丢弃旧结果
+            }
+            if (gen != lyricGeneration_.load(std::memory_order_relaxed)) continue;
+
+            PostToUi([this, gen, result]()
+            {
+                if (gen != lyricGeneration_.load(std::memory_order_relaxed)) return;
+                ApplyLyricsResult(result);
+            });
+        }
+
+        winrt::uninit_apartment();
+    }
+
+    void MainWindow::BeginLyricsLoading()
+    {
+        lyricLines_.clear();
+        displayedLyricLine_ = -1;
+        ShowLyricMessage(L"正在获取歌词…");
+    }
+
+    void MainWindow::ApplyLyricsResult(const KugouCore::LyricFetchResult& result)
+    {
+        if (!result.ok || result.lines.empty())
+        {
+            lyricLines_.clear();
+            displayedLyricLine_ = -1;
+            ShowLyricMessage(result.error.empty() ? L"未找到歌词" : result.error);
+            return;
+        }
+
+        lyricLines_ = result.lines;
+        displayedLyricLine_ = -1;
+        lyricMessage_.clear();
+        LyricMessageText().Visibility(Visibility::Collapsed);
+        UpdateLyricsForTime(lastShownMs_);
+    }
+
+    void MainWindow::ResetLyricsUi()
+    {
+        lyricLines_.clear();
+        displayedLyricLine_ = -1;
+        ShowLyricMessage(L"等待播放…");
+    }
+
+    void MainWindow::ShowLyricMessage(const std::wstring& message)
+    {
+        lyricMessage_ = message;
+        lyricBlocks_.clear();
+        lyricSyllableCenters_.clear();
+        lyricSyllableStates_.clear();
+        lyricLayoutWidth_ = 0.0;
+        lyricArrow_ = nullptr;
+        lyricActiveBrush_ = nullptr;
+        lyricActiveBlockIndex_ = -1;
+        try
+        {
+            LyricCanvas().Children().Clear();
+            LyricPrevText().Text(L"");
+            LyricTransText().Text(L"");
+            LyricNextText().Text(L"");
+            LyricMessageText().Text(Hstr(message));
+            LyricMessageText().Visibility(message.empty() ? Visibility::Collapsed : Visibility::Visible);
+        }
+        catch (...) {}
+    }
+
+    void MainWindow::OnLyricCanvasSizeChanged(IInspectable const&, SizeChangedEventArgs const&)
+    {
+        lyricLayoutWidth_ = -1.0;
+    }
+
+    void MainWindow::RebuildLyricLineVisual()
+    {
+        lyricBlocks_.clear();
+        lyricSyllableCenters_.clear();
+        lyricSyllableStates_.clear();
+        lyricArrow_ = nullptr;
+        lyricArrowTop_ = 0.0;
+        lyricActiveBrush_ = nullptr;
+        lyricActiveBlockIndex_ = -1;
+        try
+        {
+            LyricCanvas().Children().Clear();
+        }
+        catch (...)
+        {
+            return;
+        }
+
+        double width = static_cast<double>(LyricCanvas().ActualWidth());
+        lyricLayoutWidth_ = width;
+
+        if (displayedLyricLine_ < 0 || displayedLyricLine_ >= static_cast<int>(lyricLines_.size()))
+            return;
+
+        const auto& line = lyricLines_[displayedLyricLine_];
+        if (line.syllables.empty())
+            return;
+
+        if (displayedLyricLine_ > 0)
+            LyricPrevText().Text(Hstr(Trim(lyricLines_[displayedLyricLine_ - 1].text)));
+        else
+            LyricPrevText().Text(L"");
+        if (displayedLyricLine_ + 1 < static_cast<int>(lyricLines_.size()))
+            LyricNextText().Text(Hstr(Trim(lyricLines_[displayedLyricLine_ + 1].text)));
+        else
+            LyricNextText().Text(L"");
+        LyricTransText().Text(Hstr(Trim(line.translation)));
+
+        // 去掉音节尾部空白（保留其宽度用于排版）
+        struct Piece
+        {
+            std::wstring text;
+            int trailingSpaces = 0;
+        };
+        std::vector<Piece> pieces;
+        pieces.reserve(line.syllables.size());
+        for (const auto& syl : line.syllables)
+        {
+            Piece piece;
+            piece.text = syl.text;
+            while (!piece.text.empty() && (piece.text.back() == L' ' || piece.text.back() == L'\t'))
+            {
+                piece.text.pop_back();
+                ++piece.trailingSpaces;
+            }
+            pieces.push_back(std::move(piece));
+        }
+
+        const size_t count = pieces.size();
+        lyricBlocks_.resize(count, TextBlock{ nullptr });
+        lyricSyllableCenters_.resize(count, 0.0);
+        lyricSyllableStates_.assign(count, 0);
+        std::vector<double> blockWidths(count, 0.0);
+        std::vector<double> blockHeights(count, 0.0);
+        std::vector<double> gaps(count, 0.0);
+
+        const double baseFont = 26.0;
+        const double minFont = 12.0;
+        double fontSize = baseFont;
+
+        auto appendBlock = [&](size_t i, double size) -> TextBlock
+        {
+            if (pieces[i].text.empty()) return TextBlock{ nullptr };
+            TextBlock tb;
+            tb.Text(Hstr(pieces[i].text));
+            tb.FontFamily(FontFamily{ hstring(L"ms-appx:///Fonts/HarmonyOS_Sans_SC_Bold.ttf#HarmonyOS Sans SC") });
+            tb.FontSize(size);
+            tb.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+            tb.Foreground(MakeBrush(0x7C, 0x85, 0x95));
+            tb.TextWrapping(TextWrapping::NoWrap);
+            LyricCanvas().Children().Append(tb);
+            return tb;
+        };
+
+        auto measureAll = [&]() -> double
+        {
+            double total = 0.0;
+            for (size_t i = 0; i < count; ++i)
+            {
+                gaps[i] = pieces[i].trailingSpaces * fontSize * 0.32;
+                if (lyricBlocks_[i])
+                {
+                    lyricBlocks_[i].Measure(winrt::Windows::Foundation::Size(1e6f, 1e6f));
+                    blockWidths[i] = static_cast<double>(lyricBlocks_[i].DesiredSize().Width);
+                    blockHeights[i] = static_cast<double>(lyricBlocks_[i].DesiredSize().Height);
+                }
+                else
+                {
+                    blockWidths[i] = 0.0;
+                    blockHeights[i] = 0.0;
+                }
+                total += blockWidths[i] + gaps[i];
+            }
+            return total;
+        };
+
+        for (size_t i = 0; i < count; ++i)
+            lyricBlocks_[i] = appendBlock(i, fontSize);
+
+        double totalWidth = measureAll();
+        double available = width - 8.0;
+        if (available < 60.0) available = 60.0;
+        if (totalWidth > available && totalWidth > 0.0)
+        {
+            fontSize = std::max(minFont, baseFont * available / totalWidth);
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (lyricBlocks_[i]) lyricBlocks_[i].FontSize(fontSize);
+            }
+            totalWidth = measureAll();
+        }
+
+        double maxHeight = 0.0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (blockHeights[i] > maxHeight) maxHeight = blockHeights[i];
+        }
+        if (maxHeight <= 0.0) maxHeight = fontSize * 1.3;
+
+        double canvasHeight = static_cast<double>(LyricCanvas().ActualHeight());
+        if (canvasHeight <= 0.0) canvasHeight = 68.0;
+        const double arrowFont = 20.0;
+        const double arrowHeight = 24.0;
+        const double gapAfterLine = 2.0;
+        const double totalHeight = maxHeight + gapAfterLine + arrowHeight;
+        double lineTop = (canvasHeight - totalHeight) / 2.0 - 4.0;
+        if (lineTop < 0.0) lineTop = 0.0;
+        lyricArrowTop_ = lineTop + maxHeight + gapAfterLine;
+
+        double offsetX = totalWidth < width ? (width - totalWidth) / 2.0 : 4.0;
+        double x = offsetX;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (lyricBlocks_[i])
+            {
+                Canvas::SetLeft(lyricBlocks_[i], x);
+                Canvas::SetTop(lyricBlocks_[i], lineTop);
+            }
+            lyricSyllableCenters_[i] = x + blockWidths[i] / 2.0;
+            x += blockWidths[i] + gaps[i];
+        }
+
+        TextBlock arrow;
+        arrow.Text(L"↑");
+        arrow.FontFamily(FontFamily{ hstring(L"ms-appx:///Fonts/HarmonyOS_Sans_SC_Bold.ttf#HarmonyOS Sans SC") });
+        arrow.FontSize(arrowFont);
+        arrow.FontWeight(winrt::Windows::UI::Text::FontWeights::Bold());
+        arrow.Foreground(MakeBrush(0x34, 0xD3, 0x99));
+        arrow.Visibility(Visibility::Collapsed);
+        arrow.Measure(winrt::Windows::Foundation::Size(1e6f, 1e6f));
+        LyricCanvas().Children().Append(arrow);
+        lyricArrow_ = arrow;
+    }
+
+    void MainWindow::UpdateLyricsForTime(double ms)
+    {
+        if (lyricLines_.empty()) return;
+
+        int found = -1;
+        for (int i = 0; i < static_cast<int>(lyricLines_.size()); ++i)
+        {
+            if (lyricLines_[i].startMs <= ms) found = i;
+            else break;
+        }
+        if (found < 0) found = 0;
+
+        if (found != displayedLyricLine_ ||
+            std::fabs(static_cast<double>(LyricCanvas().ActualWidth()) - lyricLayoutWidth_) > 0.5)
+        {
+            displayedLyricLine_ = found;
+            RebuildLyricLineVisual();
+        }
+
+        if (displayedLyricLine_ < 0 || displayedLyricLine_ >= static_cast<int>(lyricLines_.size()))
+            return;
+        const auto& line = lyricLines_[displayedLyricLine_];
+        const size_t count = std::min(line.syllables.size(), lyricBlocks_.size());
+
+        int activeIndex = -1;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto& syl = line.syllables[i];
+            int state = 0;
+            if (ms >= syl.endMs)
+            {
+                state = 1;
+            }
+            else if (ms >= syl.startMs)
+            {
+                state = 2;
+                activeIndex = static_cast<int>(i);
+            }
+
+            if (i < lyricSyllableStates_.size() && lyricSyllableStates_[i] != state)
+            {
+                lyricSyllableStates_[i] = state;
+                if (lyricBlocks_[i])
+                {
+                    if (state == 1)
+                        lyricBlocks_[i].Foreground(MakeBrush(0x34, 0xD3, 0x99));
+                    else if (state == 2)
+                        lyricBlocks_[i].Foreground(MakeBrush(0x22, 0xD3, 0xEE));
+                    else
+                        lyricBlocks_[i].Foreground(MakeBrush(0x7C, 0x85, 0x95));
+                }
+            }
+        }
+
+        // 当前字/词渲染进度：文字从左到右按时间比例填充，箭头同步扫过该词
+        double activeProgress = 0.0;
+        if (activeIndex >= 0 && activeIndex < static_cast<int>(count))
+        {
+            const auto& activeSyl = line.syllables[activeIndex];
+            double span = static_cast<double>(activeSyl.endMs - activeSyl.startMs);
+            activeProgress = span > 0.0 ? (ms - activeSyl.startMs) / span : 1.0;
+            if (activeProgress < 0.0) activeProgress = 0.0;
+            if (activeProgress > 1.0) activeProgress = 1.0;
+
+            auto block = lyricBlocks_[activeIndex];
+            if (block)
+            {
+                if (lyricActiveBlockIndex_ != activeIndex || !lyricActiveBrush_)
+                {
+                    LinearGradientBrush brush;
+                    brush.StartPoint(winrt::Windows::Foundation::Point{ 0.0f, 0.5f });
+                    brush.EndPoint(winrt::Windows::Foundation::Point{ 1.0f, 0.5f });
+                    winrt::Windows::UI::Color activeColor{ 255, 0x22, 0xD3, 0xEE };
+                    winrt::Windows::UI::Color pendingColor{ 255, 0x7C, 0x85, 0x95 };
+                    GradientStop s0;
+                    s0.Color(activeColor);
+                    s0.Offset(0.0f);
+                    GradientStop s1;
+                    s1.Color(activeColor);
+                    s1.Offset(0.0f);
+                    GradientStop s2;
+                    s2.Color(pendingColor);
+                    s2.Offset(0.0f);
+                    brush.GradientStops().Append(s0);
+                    brush.GradientStops().Append(s1);
+                    brush.GradientStops().Append(s2);
+                    lyricActiveBrush_ = brush;
+                    lyricActiveBlockIndex_ = activeIndex;
+                    block.Foreground(brush);
+                }
+                auto stops = lyricActiveBrush_.GradientStops();
+                if (stops.Size() >= 3)
+                {
+                    float p = static_cast<float>(activeProgress);
+                    stops.GetAt(1).Offset(p);
+                    stops.GetAt(2).Offset(p);
+                }
+            }
+            else
+            {
+                lyricActiveBrush_ = nullptr;
+                lyricActiveBlockIndex_ = -1;
+            }
+        }
+        else
+        {
+            lyricActiveBrush_ = nullptr;
+            lyricActiveBlockIndex_ = -1;
+        }
+
+        if (lyricArrow_)
+        {
+            if (activeIndex >= 0 && activeIndex < static_cast<int>(lyricSyllableCenters_.size()))
+            {
+                double arrowX = lyricSyllableCenters_[activeIndex];
+                lyricArrow_.Measure(winrt::Windows::Foundation::Size(1e6f, 1e6f));
+                double arrowWidth = static_cast<double>(lyricArrow_.DesiredSize().Width);
+                Canvas::SetLeft(lyricArrow_, arrowX - arrowWidth / 2.0);
+                Canvas::SetTop(lyricArrow_, lyricArrowTop_);
+                lyricArrow_.Visibility(Visibility::Visible);
+            }
+            else
+            {
+                lyricArrow_.Visibility(Visibility::Collapsed);
+            }
+        }
+    }
+
+    // ---- BPM 检测 ----
+
+    void MainWindow::UpdateBpmUi(double bpm)
+    {
+        if (bpm > 0.0)
+        {
+            wchar_t buf[64]{};
+            swprintf_s(buf, L"BPM %.1f", bpm);
+            BpmText().Text(buf);
+        }
+        else
+        {
+            BpmText().Text(L"BPM --");
         }
     }
 }
