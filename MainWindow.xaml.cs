@@ -130,7 +130,7 @@ namespace KugouTimeline
             _hasSong = true;
             _durationMs = snap.DurationMs;
             Timeline.DurationMs = snap.DurationMs;
-            TotalTimeText.Text = "/ " + TimeFormat.FormatDuration(snap.DurationMs);
+            TotalTimeText.Text = "/ " + TimeFormat.FormatMs(snap.DurationMs);
 
             string ps = (snap.PlayStatus ?? "").ToLowerInvariant();
             bool playing = ps == "playing";
@@ -171,7 +171,9 @@ namespace KugouTimeline
             {
                 _anchorRawMs = rawMs;
                 _anchorSw = nowSw;
-                _lastShownMs = rawMs;
+                // 换歌/首次同步直接重置；跳转同步时若实际位置只落后一点，保留已显示位置避免向后抽搐
+                if (songChanged || _lastRawTicks < 0 || rawMs >= _lastShownMs || _lastShownMs - rawMs > 300)
+                    _lastShownMs = rawMs;
             }
             else if (rawChanged)
             {
@@ -269,7 +271,7 @@ namespace KugouTimeline
             ArtistText.Text = "—";
             SetPlayStateText("未在播放", "#8B93A1");
             CurrentTimeText.Text = TimeFormat.FormatMs(0);
-            TotalTimeText.Text = "/ 00:00";
+            TotalTimeText.Text = "/ 00:00.000";
             Timeline.Reset();
             if (!string.IsNullOrEmpty(_lastCoverUrl))
             {
@@ -315,6 +317,8 @@ namespace KugouTimeline
             _lastShownMs = target;
             _seekTargetMs = target;
             _seekExpireSw = nowSw + Stopwatch.Frequency * 2;
+            CurrentTimeText.Text = TimeFormat.FormatMs(target);
+            Timeline.PositionMs = target;
             ClickedText.Text = "已跳转到 " + TimeFormat.FormatMs(target);
 
             try

@@ -15,7 +15,7 @@ namespace KugouTimeline
         public event EventHandler<double> SeekRequested;
 
         private const double PadX = 2;
-        private const double TrackTop = 40;
+        private const double TrackTop = 36;
         private const double TrackHeight = 8;
         private const double ThumbRadius = 6.5;
 
@@ -32,6 +32,7 @@ namespace KugouTimeline
         private static readonly Pen HoverPen = FreezePen(Color.FromRgb(0x6B, 0x72, 0x80), 1);
         private static readonly Brush BubbleBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x2B, 0x33, 0x42)));
         private static readonly Brush BubbleTextBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF3, 0xF5, 0xF7)));
+        private static readonly Brush RangeTextBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x6B, 0x72, 0x80)));
         private static readonly Pen ClickedPen = FreezePen(Color.FromRgb(0xFB, 0xBF, 0x24), 1.5);
 
         public double DurationMs
@@ -118,7 +119,7 @@ namespace KugouTimeline
             if (_hoverMs.HasValue && _durationMs > 0)
             {
                 double hx = trackLeft + trackWidth * Clamp01(_hoverMs.Value / _durationMs);
-                dc.DrawLine(HoverPen, new Point(hx, TrackTop - 8), new Point(hx, TrackTop + TrackHeight + 8));
+                dc.DrawLine(HoverPen, new Point(hx, TrackTop - 8), new Point(hx, TrackTop + TrackHeight + 4));
 
                 string label = TimeFormat.FormatMs(_hoverMs.Value);
                 double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
@@ -135,6 +136,20 @@ namespace KugouTimeline
 
                 dc.DrawRoundedRectangle(BubbleBrush, null, new Rect(bx, by, bubbleW, bubbleH), 7, 7);
                 dc.DrawText(text, new Point(bx + 8, by + (bubbleH - text.Height) / 2));
+            }
+
+            // 进度条两端时间范围：0:00.000 - 总时长.000
+            {
+                double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+                var rangeTypeface = new Typeface(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+                var startText = new FormattedText("00:00.000", CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                    rangeTypeface, 10, RangeTextBrush, pixelsPerDip);
+                string endLabel = _durationMs > 0 ? TimeFormat.FormatMs(_durationMs) : "00:00.000";
+                var endText = new FormattedText(endLabel, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                    rangeTypeface, 10, RangeTextBrush, pixelsPerDip);
+                double labelY = TrackTop + TrackHeight + 6;
+                dc.DrawText(startText, new Point(trackLeft, labelY));
+                dc.DrawText(endText, new Point(width - PadX - endText.Width, labelY));
             }
         }
 
@@ -190,6 +205,8 @@ namespace KugouTimeline
 
             double ms = ComputeMs(e.GetPosition(this).X);
             _dragging = false;
+            // 立即把进度位置设为目标值，避免松手瞬间先回显旧位置再跳到目标造成抽搐
+            _positionMs = ms;
             _hoverMs = ms;
             _clickedMs = ms;
             InvalidateVisual();

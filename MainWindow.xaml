@@ -69,7 +69,7 @@
             </Grid.ColumnDefinitions>
             <TextBlock x:Name="CurrentTimeText" Text="00:00.000" FontFamily="Consolas" FontSize="56"
                        FontWeight="Bold" Foreground="#F3F5F7" VerticalAlignment="Bottom" />
-            <TextBlock x:Name="TotalTimeText" Grid.Column="1" Text="/ 00:00" FontFamily="Consolas"
+            <TextBlock x:Name="TotalTimeText" Grid.Column="1" Text="/ 00:00.000" FontFamily="Consolas"
                        FontSize="18" Foreground="#7C8595" VerticalAlignment="Bottom" Margin="12,0,0,13" />
             <TextBlock Grid.Column="2" Text="原始进度精度 100ns" FontSize="11" Foreground="#6B7280"
                        VerticalAlignment="Bottom" Margin="0,0,0,15" />
