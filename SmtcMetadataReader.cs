@@ -14,6 +14,7 @@ namespace KugouTimeline
         public string Title = "";
         public string Artist = "";
         public byte[] Thumbnail;
+        public bool? IsPlaying;
     }
 
     /// <summary>
@@ -40,6 +41,21 @@ namespace KugouTimeline
                     s.SourceAppUserModelId != null &&
                     s.SourceAppUserModelId.IndexOf("kugou", StringComparison.OrdinalIgnoreCase) >= 0);
                 if (session == null) return info;
+
+                try
+                {
+                    var playback = session.GetPlaybackInfo();
+                    if (playback != null)
+                    {
+                        if (playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                            info.IsPlaying = true;
+                        else if (playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+                            info.IsPlaying = false;
+                    }
+                }
+                catch
+                {
+                }
 
                 var props = await session.TryGetMediaPropertiesAsync();
                 if (props == null) return info;

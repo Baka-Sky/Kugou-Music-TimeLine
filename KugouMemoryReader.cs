@@ -48,6 +48,26 @@ namespace KugouTimeline
         private const long OffG_H = 0x18;
         private const long OffH_SeekMethod = 0x50;
 
+        // ---- 特征定位（更抗更新的只读定位方式）----
+        // 在 kugou.dll 的 .text 中搜索播放器对象构造函数特征码，由首条 lea 推出虚表地址，
+        // 再在私有可写内存中查找以该虚表开头的对象。字段偏移先用 20.1.71 的 +0x40/+0xF8，
+        // 每次读取都会校验；若字段布局变化，会尝试在对象内自动寻找随 1x 时间推进的 100ns 字段。
+        private static readonly int[] CtorPattern =
+        {
+            0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x89, 0x01,
+            0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x89, 0x41, 0x08,
+            0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x89, 0x41, 0x10,
+            0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x89, 0x41, 0x18,
+            0x44, 0x89, 0x71, 0x20, 0x4C, 0x89, 0x71, 0x28, 0x4C, 0x89, 0x71, 0x30,
+            0xC7, 0x41, 0x38, 0x64, 0x00, 0x00, 0x00,
+        };
+        private const int SigPositionOffset = 0x40;
+        private const int SigDurationOffset = 0xF8;
+        private const long MaxTrackTicks = 4L * 3600 * 1000 * 10000;
+        private const uint MEM_COMMIT = 0x1000;
+        private const uint MEM_PRIVATE = 0x20000;
+        private const uint PAGE_READWRITE = 0x04;
+
         private const uint PROCESS_VM_READ = 0x0010;
         private const uint PROCESS_QUERY_INFORMATION = 0x0400;
         private const uint PROCESS_VM_WRITE = 0x0020;
@@ -87,6 +107,22 @@ namespace KugouTimeline
         [DllImport("kernel32.dll")]
         private static extern bool CloseHandle(IntPtr handle);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMORY_BASIC_INFORMATION
+        {
+            public IntPtr BaseAddress;
+            public IntPtr AllocationBase;
+            public uint AllocationProtect;
+            public IntPtr RegionSize;
+            public uint State;
+            public uint Protect;
+            public uint Type;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr VirtualQueryEx(IntPtr hProcess, IntPtr address,
+            out MEMORY_BASIC_INFORMATION info, IntPtr length);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count);
 
@@ -94,12 +130,23 @@ namespace KugouTimeline
         private IntPtr _hProcess;
         private IntPtr _hwnd;
         private long _kugouBase;
+        private long _kugouSize;
         private int _pid;
         private bool _canSeek;
+
+        private long _sigVtable;
+        private long _sigObject;
+        private int _sigPosOffset = SigPositionOffset;
+        private int _sigDurOffset = SigDurationOffset;
+        private long _lastSigLocateSw;
+        private long _lastSigPosTicks;
+        private long _lastSigMoveSw;
+        private bool _sigIsPlaying;
 
         public string LastError { get; private set; }
         public int ProcessId { get { return _pid; } }
         public bool CanSeek { get { return _canSeek; } }
+        public bool SignatureLocated { get { return _sigObject != 0; } }
 
         public bool IsConnected
         {
@@ -117,14 +164,54 @@ namespace KugouTimeline
             LastError = null;
 
             Process main = null;
+            long moduleBase = 0;
+            long moduleSize = 0;
             try
             {
-                main = Process.GetProcessesByName("KuGou")
-                    .FirstOrDefault(p =>
+                var candidates = Process.GetProcessesByName("KuGou");
+                // 优先选择同时加载 kgplayer.dll 与 kugou.dll 的主进程（CEF 多进程中只有主进程持有播放器对象）
+                foreach (var p in candidates)
+                {
+                    try
+                    {
+                        long kb = 0, ks = 0;
+                        bool hasPlayer = false;
+                        foreach (ProcessModule module in p.Modules)
+                        {
+                            string name = module.ModuleName;
+                            if (string.IsNullOrEmpty(name)) continue;
+                            if (name.Equals("kugou.dll", StringComparison.OrdinalIgnoreCase))
+                            {
+                                kb = (long)module.BaseAddress;
+                                ks = module.ModuleMemorySize;
+                            }
+                            else if (name.Equals("kgplayer.dll", StringComparison.OrdinalIgnoreCase))
+                            {
+                                hasPlayer = true;
+                            }
+                        }
+                        if (kb != 0 && hasPlayer && p.MainWindowHandle != IntPtr.Zero)
+                        {
+                            main = p; moduleBase = kb; moduleSize = ks;
+                            break;
+                        }
+                        if (kb != 0 && hasPlayer && main == null)
+                        {
+                            main = p; moduleBase = kb; moduleSize = ks;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (main == null)
+                {
+                    main = candidates.FirstOrDefault(p =>
                     {
                         try { return p.MainWindowHandle != IntPtr.Zero; }
                         catch { return false; }
                     });
+                }
             }
             catch
             {
@@ -152,25 +239,28 @@ namespace KugouTimeline
                 return false;
             }
 
-            long moduleBase = 0;
-            try
+            if (moduleBase == 0)
             {
-                foreach (ProcessModule module in main.Modules)
+                try
                 {
-                    string name = module.ModuleName;
-                    if (!string.IsNullOrEmpty(name) && name.Equals("kugou.dll", StringComparison.OrdinalIgnoreCase))
+                    foreach (ProcessModule module in main.Modules)
                     {
-                        moduleBase = (long)module.BaseAddress;
-                        break;
+                        string name = module.ModuleName;
+                        if (!string.IsNullOrEmpty(name) && name.Equals("kugou.dll", StringComparison.OrdinalIgnoreCase))
+                        {
+                            moduleBase = (long)module.BaseAddress;
+                            moduleSize = module.ModuleMemorySize;
+                            break;
+                        }
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                LastError = "读取酷狗模块失败: " + ex.Message;
-                CloseHandle(handle);
-                main.Dispose();
-                return false;
+                catch (Exception ex)
+                {
+                    LastError = "读取酷狗模块失败: " + ex.Message;
+                    CloseHandle(handle);
+                    main.Dispose();
+                    return false;
+                }
             }
 
             if (moduleBase == 0)
@@ -185,7 +275,14 @@ namespace KugouTimeline
             _hProcess = handle;
             _pid = main.Id;
             _kugouBase = moduleBase;
+            _kugouSize = moduleSize;
             _canSeek = canSeek;
+            _sigVtable = 0;
+            _sigObject = 0;
+            _sigPosOffset = SigPositionOffset;
+            _sigDurOffset = SigDurationOffset;
+            _lastSigLocateSw = 0;
+            _lastSigPosTicks = -1;
             try
             {
                 main.Refresh();
@@ -199,6 +296,14 @@ namespace KugouTimeline
         }
 
         public bool TryRead(out MemoryPlaybackState state)
+        {
+            state = new MemoryPlaybackState();
+            if (!IsConnected) return false;
+            if (TryReadSignature(out state)) return true;
+            return TryReadLegacy(out state);
+        }
+
+        private bool TryReadLegacy(out MemoryPlaybackState state)
         {
             state = new MemoryPlaybackState();
             if (!IsConnected) return false;
@@ -245,6 +350,291 @@ namespace KugouTimeline
             {
                 return false;
             }
+        }
+
+        private void ResetSignature()
+        {
+            _sigVtable = 0;
+            _sigObject = 0;
+            _sigPosOffset = SigPositionOffset;
+            _sigDurOffset = SigDurationOffset;
+            _lastSigPosTicks = -1;
+            _sigIsPlaying = false;
+        }
+
+        private bool ReadBytes(long address, int size, out byte[] data)
+        {
+            data = new byte[size];
+            int offset = 0;
+            IntPtr read;
+            while (offset < size)
+            {
+                int chunk = Math.Min(4 * 1024 * 1024, size - offset);
+                byte[] part = new byte[chunk];
+                if (!ReadProcessMemory(_hProcess, (IntPtr)(address + offset), part, chunk, out read) || (long)read != chunk)
+                {
+                    data = null;
+                    return false;
+                }
+                Buffer.BlockCopy(part, 0, data, offset, chunk);
+                offset += chunk;
+            }
+            return true;
+        }
+
+        private bool TryReadSignature(out MemoryPlaybackState state)
+        {
+            state = new MemoryPlaybackState();
+            long now = Stopwatch.GetTimestamp();
+            if (_sigObject == 0)
+            {
+                if (_lastSigLocateSw != 0 && now - _lastSigLocateSw < Stopwatch.Frequency * 3) return false;
+                _lastSigLocateSw = now;
+                if (!TryLocateSignatureObject()) return false;
+            }
+
+            byte[] obj;
+            if (!ReadBytes(_sigObject, 0x180, out obj))
+            {
+                ResetSignature();
+                return false;
+            }
+            long head = BitConverter.ToInt64(obj, 0);
+            if (head != _sigVtable)
+            {
+                ResetSignature();
+                _lastSigLocateSw = 0;
+                return false;
+            }
+
+            long posTicks = BitConverter.ToInt64(obj, _sigPosOffset);
+            long durTicks = BitConverter.ToInt64(obj, _sigDurOffset);
+            if (posTicks < 0 || posTicks > MaxTrackTicks || durTicks < 0 || durTicks > MaxTrackTicks)
+            {
+                ResetSignature();
+                _lastSigLocateSw = 0;
+                return false;
+            }
+            if (durTicks < 1000L * 10000) return false; // 尚未有可播放歌曲
+            if (posTicks > durTicks + 5000L * 10000) return false;
+
+            // 内存层简易播放状态推断；MainWindow 会优先用 SMTC 官方状态覆盖
+            if (_lastSigPosTicks >= 0)
+            {
+                if (posTicks != _lastSigPosTicks)
+                {
+                    _sigIsPlaying = true;
+                    _lastSigMoveSw = now;
+                }
+                else if (now - _lastSigMoveSw > Stopwatch.Frequency / 2)
+                {
+                    _sigIsPlaying = false;
+                }
+            }
+            else
+            {
+                _lastSigMoveSw = now;
+            }
+            _lastSigPosTicks = posTicks;
+
+            string title = ReadWindowTitle();
+            state.Available = true;
+            state.WindowTitle = title;
+            state.FileName = ExtractSongName(title);
+            state.ProgressTicks100Ns = posTicks;
+            state.ProgressMs = posTicks / 10000.0;
+            state.DurationMs = durTicks / 10000.0;
+            state.IsPlaying = _sigIsPlaying;
+            return true;
+        }
+
+        private bool TryLocateSignatureObject()
+        {
+            _sigObject = 0;
+            _sigVtable = 0;
+            _sigPosOffset = SigPositionOffset;
+            _sigDurOffset = SigDurationOffset;
+
+            if (_kugouBase == 0 || _kugouSize == 0) return false;
+            byte[] header;
+            if (!ReadBytes(_kugouBase, 0x1000, out header)) return false;
+            if (header[0] != (byte)'M' || header[1] != (byte)'Z') return false;
+            int peOffset = BitConverter.ToInt32(header, 0x3C);
+            if (peOffset < 0 || peOffset > header.Length - 24) return false;
+            if (header[peOffset] != (byte)'P' || header[peOffset + 1] != (byte)'E') return false;
+            int sectionCount = BitConverter.ToUInt16(header, peOffset + 6);
+            int optSize = BitConverter.ToUInt16(header, peOffset + 20);
+            int sectionTable = peOffset + 24 + optSize;
+            int textRva = 0;
+            int textSize = 0;
+            for (int i = 0; i < sectionCount; i++)
+            {
+                int entry = sectionTable + i * 40;
+                if (entry + 40 > header.Length) break;
+                if (header[entry] == (byte)'.' && header[entry + 1] == (byte)'t' && header[entry + 2] == (byte)'e'
+                    && header[entry + 3] == (byte)'x' && header[entry + 4] == (byte)'t')
+                {
+                    textSize = BitConverter.ToInt32(header, entry + 8);
+                    textRva = BitConverter.ToInt32(header, entry + 12);
+                    break;
+                }
+            }
+            if (textSize <= 0 || textSize > 128 * 1024 * 1024 || (long)textRva + textSize > _kugouSize) return false;
+
+            byte[] text;
+            if (!ReadBytes(_kugouBase + textRva, textSize, out text)) return false;
+            var vtableRvas = new System.Collections.Generic.HashSet<long>();
+            int patLen = CtorPattern.Length;
+            int limit = text.Length - patLen;
+            for (int i = 0; i <= limit; i++)
+            {
+                if (text[i] != 0x48) continue;
+                bool match = true;
+                for (int k = 1; k < patLen; k++)
+                {
+                    int expected = CtorPattern[k];
+                    if (expected >= 0 && text[i + k] != (byte)expected)
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match) continue;
+                int disp = BitConverter.ToInt32(text, i + 3);
+                long rva = (long)textRva + i + 7 + disp;
+                if (rva > 0 && rva + 8 <= _kugouSize) vtableRvas.Add(rva);
+            }
+            if (vtableRvas.Count != 1) return false;
+            long vtable = _kugouBase + vtableRvas.First();
+            if (!IsUserPointer(vtable)) return false;
+            _sigVtable = vtable;
+
+            // 在私有可读写内存中查找以该虚表开头的对象
+            long firstObj = 0;
+            var candidateObjs = new System.Collections.Generic.List<long>();
+            long address = 0;
+            MEMORY_BASIC_INFORMATION mbi;
+            long mbiSize = (long)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION));
+            while (VirtualQueryEx(_hProcess, (IntPtr)address, out mbi, (IntPtr)mbiSize) != IntPtr.Zero)
+            {
+                long baseAddr = (long)mbi.BaseAddress;
+                long regionSize = (long)mbi.RegionSize;
+                if (regionSize <= 0) break;
+                long next = baseAddr + regionSize;
+                if (next <= address) break;
+                address = next;
+
+                if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) continue;
+                if ((mbi.Protect & 0xFF) != PAGE_READWRITE || (mbi.Protect & 0x100) != 0) continue;
+                if (regionSize > 256L * 1024 * 1024) continue;
+
+                const int chunkBytes = 4 * 1024 * 1024;
+                byte[] vtableBytes = BitConverter.GetBytes(vtable);
+                for (long off = 0; off < regionSize; off += chunkBytes)
+                {
+                    int chunk = (int)Math.Min((long)chunkBytes, regionSize - off);
+                    byte[] buf;
+                    if (!ReadBytes(baseAddr + off, chunk, out buf)) continue;
+                    for (int j = 0; j + 8 <= chunk; j += 8)
+                    {
+                        if (!ByteArrayEquals(buf, j, vtableBytes)) continue;
+                        long objAddr = baseAddr + off + j;
+                        if (ValidatePlayerObject(objAddr, vtable, out _, out long durTicks))
+                        {
+                            if (durTicks > 0)
+                            {
+                                _sigObject = objAddr;
+                                _sigPosOffset = SigPositionOffset;
+                                _sigDurOffset = SigDurationOffset;
+                                return true;
+                            }
+                            if (firstObj == 0) firstObj = objAddr;
+                            if (candidateObjs.Count < 8) candidateObjs.Add(objAddr);
+                        }
+                    }
+                }
+            }
+
+            if (firstObj == 0) return false;
+            // 固定字段偏移失效时，尝试在对象内部动态寻找 1x 推进的 100ns 位置字段与合理的时长常量
+            foreach (long objAddr in candidateObjs)
+            {
+                int posOff, durOff;
+                if (TryDiscoverFields(objAddr, vtable, out posOff, out durOff))
+                {
+                    _sigObject = objAddr;
+                    _sigPosOffset = posOff;
+                    _sigDurOffset = durOff;
+                    return true;
+                }
+            }
+            _sigObject = firstObj;
+            _sigPosOffset = SigPositionOffset;
+            _sigDurOffset = SigDurationOffset;
+            return true;
+        }
+
+        private static bool ByteArrayEquals(byte[] buf, int offset, byte[] pattern)
+        {
+            for (int i = 0; i < pattern.Length; i++)
+                if (buf[offset + i] != pattern[i]) return false;
+            return true;
+        }
+
+        private bool ValidatePlayerObject(long objAddr, long vtable, out long posTicks, out long durTicks)
+        {
+            posTicks = 0;
+            durTicks = 0;
+            byte[] obj;
+            if (!ReadBytes(objAddr, 0x180, out obj)) return false;
+            if (BitConverter.ToInt64(obj, 0) != vtable) return false;
+            posTicks = BitConverter.ToInt64(obj, _sigPosOffset);
+            durTicks = BitConverter.ToInt64(obj, _sigDurOffset);
+            if (posTicks < 0 || posTicks > MaxTrackTicks) return false;
+            if (durTicks < 0 || durTicks > MaxTrackTicks) return false;
+            if (durTicks > 0 && posTicks > durTicks + 5000L * 10000) return false;
+            return true;
+        }
+
+        private bool TryDiscoverFields(long objAddr, long vtable, out int posOffset, out int durOffset)
+        {
+            posOffset = -1;
+            durOffset = -1;
+            const int size = 0x800;
+            byte[] b1, b2;
+            if (!ReadBytes(objAddr, size, out b1)) return false;
+            long t1 = Stopwatch.GetTimestamp();
+            System.Threading.Thread.Sleep(150);
+            if (!ReadBytes(objAddr, size, out b2)) return false;
+            long t2 = Stopwatch.GetTimestamp();
+            double elapsedMs = (t2 - t1) * 1000.0 / Stopwatch.Frequency;
+            if (elapsedMs <= 30) return false;
+            double expectedTicks = elapsedMs * 10000.0;
+            double tolerance = Math.Max(2000L * 10000.0, expectedTicks * 0.5);
+            for (int off = 8; off + 8 <= size; off += 8)
+            {
+                long v1 = BitConverter.ToInt64(b1, off);
+                long v2 = BitConverter.ToInt64(b2, off);
+                if (v1 < 0 || v2 < 0 || v1 > MaxTrackTicks || v2 > MaxTrackTicks) continue;
+                if (Math.Abs((v2 - v1) - expectedTicks) < tolerance)
+                {
+                    posOffset = off;
+                    long bestDur = long.MaxValue;
+                    for (int doff = 8; doff + 8 <= size; doff += 8)
+                    {
+                        long d1 = BitConverter.ToInt64(b1, doff);
+                        long d2 = BitConverter.ToInt64(b2, doff);
+                        if (d1 != d2) continue;
+                        if (d1 < v2 + 1000L * 10000) continue;
+                        if (d1 > MaxTrackTicks) continue;
+                        if (d1 < bestDur) { bestDur = d1; durOffset = doff; }
+                    }
+                    if (durOffset >= 0) return true;
+                    posOffset = -1;
+                    durOffset = -1;
+                }
+            }
+            return false;
         }
 
         public string ReadWindowTitle()
@@ -337,8 +727,10 @@ namespace KugouTimeline
             }
             _hwnd = IntPtr.Zero;
             _kugouBase = 0;
+            _kugouSize = 0;
             _pid = 0;
             _canSeek = false;
+            ResetSignature();
         }
 
         /// <summary>

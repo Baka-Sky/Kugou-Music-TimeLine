@@ -44,6 +44,7 @@ namespace KugouTimeline
         private bool _smtcBusy;
         private long _lastSmtcQuerySw;
         private string _lastSmtcKey = "";
+        private bool? _smtcPlaying;
 
         public MainWindow()
         {
@@ -106,7 +107,7 @@ namespace KugouTimeline
                         if (_memory.TryRead(out mem) && mem.Available)
                         {
                             ApplyMemorySnapshot(mem);
-                            SetConnectedUi(true, "已连接 · 无参数模式");
+                            SetConnectedUi(true, "已连接 · 无参数模式" + (_memory.SignatureLocated ? "（特征定位）" : ""));
                             await TryRefreshSmtcAsync();
                             await Task.Delay(25);
                         }
@@ -126,9 +127,10 @@ namespace KugouTimeline
                         _hasState = false;
                         _lastSmtcKey = "";
                         _lastSmtcQuerySw = 0;
+                        _smtcPlaying = null;
                         _smtc.ResetCache();
                         SetModeUi(true);
-                        SetConnectedUi(true, "已连接 · 无参数模式");
+                        SetConnectedUi(true, "已连接 · 无参数模式" + (_memory.SignatureLocated ? "（特征定位）" : ""));
 
                         MemoryPlaybackState mem;
                         if (_memory.TryRead(out mem) && mem.Available)
@@ -197,7 +199,7 @@ namespace KugouTimeline
                 FileName = fileName,
                 Hash = "mem:" + fileName,
                 CoverUrl = "",
-                PlayStatus = mem.IsPlaying ? "playing" : "paused",
+                PlayStatus = ((_smtcPlaying.HasValue ? _smtcPlaying.Value : mem.IsPlaying)) ? "playing" : "paused",
                 DurationMs = mem.DurationMs,
                 ProgressTicks100Ns = mem.ProgressTicks100Ns
             };
@@ -208,12 +210,13 @@ namespace KugouTimeline
         {
             if (_smtcBusy || !_memoryMode) return;
             long nowSw = Stopwatch.GetTimestamp();
-            if (_lastSmtcQuerySw != 0 && nowSw - _lastSmtcQuerySw < Stopwatch.Frequency / 2) return;
+            if (_lastSmtcQuerySw != 0 && nowSw - _lastSmtcQuerySw < Stopwatch.Frequency / 3) return;
             _lastSmtcQuerySw = nowSw;
             _smtcBusy = true;
             try
             {
                 SmtcMediaInfo info = await _smtc.GetAsync();
+                if (info != null && info.IsPlaying.HasValue) _smtcPlaying = info.IsPlaying;
                 if (!_memoryMode || info == null || !info.Available) return;
                 string key = info.Title + "|" + info.Artist;
                 if (!info.Changed && key == _lastSmtcKey) return;
