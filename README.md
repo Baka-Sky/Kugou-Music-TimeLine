@@ -14,6 +14,7 @@
 - [为什么常规手段拿不到时间轴](#为什么常规手段拿不到时间轴)
 - [本项目是如何获取的](#本项目是如何获取的)
 - [获取条件与开启步骤](#获取条件与开启步骤)
+- [如何添加启动参数](#如何添加启动参数)
 - [构建与运行](#构建与运行)
 - [其他 APP 如何接入](#其他-app-如何接入)
 - [为什么不用 Rust，而是用 C#](#为什么不用-rust而是用-c)
@@ -267,6 +268,71 @@ curl.exe http://127.0.0.1:9225/json/list
   正常应返回一个 JSON 数组，其中包含 `url` 为 `https://pc.service.kugou.com/...`、`type` 为 `page` 的目标。
 
 满足以上条件后，直接运行本程序即可自动连接并显示实时时间。
+
+---
+
+## 如何添加启动参数
+
+酷狗需要带上以下两个参数启动，才会开启本地调试端口：
+
+```text
+--remote_debug_port=9225 --remote-debugging-address=127.0.0.1
+```
+
+> 注意是下划线版 **`--remote_debug_port`**，不是 Chromium 常见的 `--remote-debugging-port`；两个参数缺一不可。
+
+### 方法一：用本程序一键重启（推荐）
+
+运行 `KugouTimeline.exe`，点击右上角「**重启酷狗并连接**」。程序会自动结束现有酷狗进程，并带上上述参数重新启动酷狗，随后自动连接。
+
+### 方法二：修改快捷方式（永久生效）
+
+1. 先完全退出酷狗：托盘图标右键 → 退出，或执行 `taskkill /F /IM KuGou.exe`。
+2. 找到你平时启动酷狗的快捷方式（桌面 / 开始菜单 / 任务栏固定项），右键 →「属性」。
+3. 在「目标(T)」输入框的**末尾追加参数**（前面保留一个空格），例如：
+
+   ```text
+   "D:\KGMusic\KuGou.exe" --remote_debug_port=9225 --remote-debugging-address=127.0.0.1
+   ```
+
+   路径以你机器上实际的 `KuGou.exe` 为准（常见为 `D:\KGMusic\KuGou.exe`，也可能是版本目录下的 `D:\KGMusic\20.x.x.x\KuGou.exe`）。
+4. 点击「确定」保存。以后通过这个快捷方式启动酷狗，就会自动开启调试端口。
+
+> 如果想恢复默认启动，把「目标」里追加的参数删掉保存即可。
+
+### 方法三：命令行 / 脚本启动
+
+**PowerShell：**
+
+```powershell
+Get-Process KuGou -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Process 'D:\KGMusic\KuGou.exe' -ArgumentList '--remote_debug_port=9225 --remote-debugging-address=127.0.0.1'
+```
+
+**CMD：**
+
+```cmd
+taskkill /F /IM KuGou.exe
+start "" "D:\KGMusic\KuGou.exe" --remote_debug_port=9225 --remote-debugging-address=127.0.0.1
+```
+
+也可以把上面的命令保存成 `.bat` 或 `.ps1`，以后双击运行即可。
+
+### 注意事项
+
+- **必须先完全退出酷狗**：酷狗是单实例程序。如果已有普通方式启动的酷狗在运行，再带参数启动可能只会唤起旧实例，参数不会生效，9225 端口也不会开放。
+- **参数生效检查**：
+
+  ```powershell
+  netstat -ano | findstr 9225
+  curl.exe http://127.0.0.1:9225/json/list
+  ```
+
+  前者应看到 `127.0.0.1:9225 ... LISTENING`；后者应返回包含 `pc.service.kugou.com` 页面目标的 JSON 数组。
+- **端口被占用 / 想换端口**：可以换成其他端口（如 `9230`），但本程序默认使用 `KugouCdpClient.DefaultPort = 9225`，需要同步修改并重新编译；第三方 APP 则自行按需配置。
+- **只监听本机**：`--remote-debugging-address=127.0.0.1` 让端口仅绑定回环地址，不要改成 `0.0.0.0`，也不要做端口转发或暴露到局域网。
+- **需要官方页面**：参数生效后，如果 `/json/list` 里没有 `pc.service.kugou.com` 的页面目标，在酷狗中点开「推荐」或「搜索」页即可。
+- **普通启动的情况**：不带参数启动的酷狗不会开放调试端口，本程序会提示未检测到调试端口，此时点击「重启酷狗并连接」即可。
 
 ---
 
