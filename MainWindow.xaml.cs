@@ -1,0 +1,410 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace KugouTimeline
+{
+    public partial class MainWindow : Window
+    {
+        private const int DebugPort = KugouCdpClient.DefaultPort;
+
+        private readonly KugouCdpClient _client = new KugouCdpClient(DebugPort);
+        private readonly DispatcherTimer _renderTimer = new DispatcherTimer(DispatcherPriority.Render);
+
+        private bool _closing;
+        private volatile bool _restartRequested;
+        private bool _busy;
+        private long _restartGraceUntil;
+
+        // 歌曲与进度状态（仅在 UI 线程访问）
+        private bool _hasState;
+        private bool _hasSong;
+        private bool _isPlaying;
+        private string _currentHash = "";
+        private string _currentName = "";
+        private string _lastCoverUrl = "";
+        private double _durationMs;
+        private double _anchorRawMs;
+        private long _anchorSw;
+        private long _lastRawTicks = -1;
+        private double _lastShownMs;
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            _renderTimer.Interval = TimeSpan.FromMilliseconds(16);
+            _renderTimer.Tick += RenderTimer_Tick;
+            _renderTimer.Start();
+        }
+
+        private void Window_Loaded(object sender, RoutedEventArgs e)
+        {
+            var ignored = RunLoopAsync();
+        }
+
+        private void Window_Closed(object sender, EventArgs e)
+        {
+            _closing = true;
+            _renderTimer.Stop();
+            _client.Dispose();
+        }
+
+        private async Task RunLoopAsync()
+        {
+            while (!_closing)
+            {
+                try
+                {
+                    if (_restartRequested && !_busy)
+                    {
+                        _restartRequested = false;
+                        await RestartKugouAsync();
+                        continue;
+                    }
+
+                    if (!_client.IsConnected)
+                    {
+                        SetConnectedUi(false, Stopwatch.GetTimestamp() < _restartGraceUntil
+                            ? "正在等待酷狗就绪…"
+                            : "正在连接酷狗…");
+
+                        bool ok = await _client.TryConnectAsync();
+                        if (!ok)
+                        {
+                            SetConnectedUi(false, Stopwatch.GetTimestamp() < _restartGraceUntil
+                                ? "正在等待酷狗就绪…"
+                                : (_client.LastError ?? "未检测到酷狗调试端口"));
+                            await Task.Delay(900);
+                            continue;
+                        }
+
+                        _hasState = false;
+                        SetConnectedUi(true, "已连接 · 酷狗 v" + _client.KugouVersion);
+                    }
+
+                    PlaybackSnapshot snapshot = await _client.GetPlaybackAsync();
+                    ApplySnapshot(snapshot);
+                    await Task.Delay(25);
+                }
+                catch (Exception)
+                {
+                    _isPlaying = false;
+                    _client.Disconnect();
+                    SetConnectedUi(false, "连接断开，正在重连…");
+                    await Task.Delay(500);
+                }
+            }
+        }
+
+        private void ApplySnapshot(PlaybackSnapshot snap)
+        {
+            if (!snap.Available)
+            {
+                if (_hasSong || !_hasState)
+                    ResetPlaybackUi();
+                return;
+            }
+
+            long nowSw = Stopwatch.GetTimestamp();
+            bool songChanged = !_hasState
+                || !string.Equals(snap.Hash, _currentHash, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(snap.FileName, _currentName, StringComparison.Ordinal);
+
+            if (songChanged)
+            {
+                _currentHash = snap.Hash ?? "";
+                _currentName = snap.FileName ?? "";
+                UpdateSongUi(snap);
+                _hasState = true;
+                _lastRawTicks = -1;
+            }
+
+            _hasSong = true;
+            _durationMs = snap.DurationMs;
+            Timeline.DurationMs = snap.DurationMs;
+            TotalTimeText.Text = "/ " + TimeFormat.FormatDuration(snap.DurationMs);
+
+            string ps = (snap.PlayStatus ?? "").ToLowerInvariant();
+            bool playing = ps == "playing";
+            bool paused = ps == "paused" || ps == "pasued";
+            if (playing)
+                SetPlayStateText("● 播放中", "#34D399");
+            else if (paused)
+                SetPlayStateText("❚❚ 已暂停", "#FBBF24");
+            else
+                SetPlayStateText("状态: " + (string.IsNullOrEmpty(snap.PlayStatus) ? "未知" : snap.PlayStatus), "#8B93A1");
+
+            double rawMs = snap.ProgressTicks100Ns / 10000.0;
+            bool rawChanged = snap.ProgressTicks100Ns != _lastRawTicks;
+            bool seekJump = false;
+            if (_lastRawTicks >= 0 && !songChanged)
+            {
+                double lastRawMs = _lastRawTicks / 10000.0;
+                if (Math.Abs(rawMs - lastRawMs) > 300) seekJump = true;
+            }
+
+            if (songChanged || _lastRawTicks < 0 || seekJump)
+            {
+                _anchorRawMs = rawMs;
+                _anchorSw = nowSw;
+                _lastShownMs = rawMs;
+            }
+            else if (rawChanged)
+            {
+                // 每次拿到新原始进度重新锚定，渲染阶段用单调保护消除回跳
+                _anchorRawMs = rawMs;
+                _anchorSw = nowSw;
+            }
+
+            _lastRawTicks = snap.ProgressTicks100Ns;
+            _isPlaying = playing;
+        }
+
+        private void RenderTimer_Tick(object sender, EventArgs e)
+        {
+            if (!_hasSong) return;
+
+            long nowSw = Stopwatch.GetTimestamp();
+            double ms;
+            if (_isPlaying)
+            {
+                ms = _anchorRawMs + (nowSw - _anchorSw) * 1000.0 / Stopwatch.Frequency;
+                if (ms < _lastShownMs && _lastShownMs - ms < 250)
+                    ms = _lastShownMs;
+            }
+            else
+            {
+                ms = _anchorRawMs;
+            }
+
+            if (ms < 0) ms = 0;
+            if (_durationMs > 0 && ms > _durationMs) ms = _durationMs;
+
+            _lastShownMs = ms;
+            CurrentTimeText.Text = TimeFormat.FormatMs(ms);
+            Timeline.PositionMs = ms;
+        }
+
+        private void UpdateSongUi(PlaybackSnapshot snap)
+        {
+            string rawName = snap.FileName ?? "";
+            string title = rawName;
+            string artist = "";
+            int sep = rawName.IndexOf(" - ", StringComparison.Ordinal);
+            if (sep > 0)
+            {
+                artist = rawName.Substring(0, sep).Trim();
+                title = rawName.Substring(sep + 3).Trim();
+            }
+
+            TitleText.Text = string.IsNullOrEmpty(title) ? "未知歌曲" : title;
+            ArtistText.Text = string.IsNullOrEmpty(artist) ? "酷狗音乐" : artist;
+
+            string cover = snap.CoverUrl ?? "";
+            if (!string.Equals(cover, _lastCoverUrl, StringComparison.Ordinal))
+            {
+                _lastCoverUrl = cover;
+                if (string.IsNullOrEmpty(cover))
+                {
+                    CoverBox.Background = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x35));
+                }
+                else
+                {
+                    try
+                    {
+                        var bitmap = new BitmapImage();
+                        bitmap.BeginInit();
+                        bitmap.UriSource = new Uri(cover, UriKind.Absolute);
+                        bitmap.DecodePixelWidth = 184;
+                        bitmap.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+                        bitmap.EndInit();
+                        CoverBox.Background = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
+                    }
+                    catch (Exception)
+                    {
+                        CoverBox.Background = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x35));
+                    }
+                }
+            }
+        }
+
+        private void ResetPlaybackUi()
+        {
+            _hasSong = false;
+            _hasState = false;
+            _isPlaying = false;
+            _currentHash = "";
+            _currentName = "";
+            _lastRawTicks = -1;
+            _durationMs = 0;
+            _lastShownMs = 0;
+            _anchorRawMs = 0;
+
+            TitleText.Text = "等待酷狗播放…";
+            ArtistText.Text = "—";
+            SetPlayStateText("未在播放", "#8B93A1");
+            CurrentTimeText.Text = TimeFormat.FormatMs(0);
+            TotalTimeText.Text = "/ 00:00";
+            Timeline.Reset();
+            if (!string.IsNullOrEmpty(_lastCoverUrl))
+            {
+                _lastCoverUrl = "";
+                CoverBox.Background = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x35));
+            }
+        }
+
+        private void SetConnectedUi(bool connected, string text)
+        {
+            StatusText.Text = text ?? "";
+            StatusText.ToolTip = text;
+            StatusDot.Fill = connected
+                ? new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99))
+                : new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
+            StatusDot.ToolTip = text;
+        }
+
+        private void SetPlayStateText(string text, string colorHex)
+        {
+            PlayStateText.Text = text;
+            try
+            {
+                PlayStateText.Foreground = (Brush)new BrushConverter().ConvertFromString(colorHex);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private void Timeline_TimeClicked(object sender, double ms)
+        {
+            string text = TimeFormat.FormatMs(ms);
+            try
+            {
+                Clipboard.SetText(text);
+                ClickedText.Text = "点击位置 " + text + "（已复制）";
+            }
+            catch (Exception)
+            {
+                ClickedText.Text = "点击位置 " + text;
+            }
+        }
+
+        private void RestartButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_busy) return;
+            _restartRequested = true;
+            RestartButton.IsEnabled = false;
+            SetConnectedUi(false, "正在重启酷狗…");
+        }
+
+        private async Task RestartKugouAsync()
+        {
+            _busy = true;
+            try
+            {
+                _client.Disconnect();
+                _isPlaying = false;
+                SetConnectedUi(false, "正在重启酷狗…");
+
+                string exe = FindKugouExe();
+                if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
+                {
+                    SetConnectedUi(false, "未找到 KuGou.exe，请先手动启动酷狗");
+                    return;
+                }
+
+                foreach (var process in Process.GetProcessesByName("KuGou"))
+                {
+                    try { process.Kill(); } catch (Exception) { }
+                    finally { process.Dispose(); }
+                }
+
+                await Task.Delay(1500);
+
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = exe,
+                    Arguments = "--remote_debug_port=" + DebugPort + " --remote-debugging-address=127.0.0.1",
+                    WorkingDirectory = Path.GetDirectoryName(exe),
+                    UseShellExecute = true
+                };
+                Process.Start(startInfo);
+
+                _restartGraceUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 15;
+                SetConnectedUi(false, "正在等待酷狗就绪…");
+            }
+            catch (Exception ex)
+            {
+                SetConnectedUi(false, "重启酷狗失败: " + ex.Message);
+            }
+            finally
+            {
+                _busy = false;
+                RestartButton.IsEnabled = true;
+            }
+        }
+
+        private static string FindKugouExe()
+        {
+            foreach (var process in Process.GetProcessesByName("KuGou"))
+            {
+                try
+                {
+                    string file = process.MainModule.FileName;
+                    if (!string.IsNullOrEmpty(file) && File.Exists(file)) return file;
+                }
+                catch (Exception)
+                {
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+
+            try
+            {
+                using (var key = Registry.ClassesRoot.OpenSubKey(@"kugou\shell\open\command"))
+                {
+                    string command = key != null ? key.GetValue("") as string : null;
+                    string path = ExtractQuotedPath(command);
+                    if (path != null && File.Exists(path)) return path;
+                }
+            }
+            catch (Exception)
+            {
+            }
+
+            string[] candidates =
+            {
+                @"D:\KGMusic\KuGou.exe",
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"KuGou\KuGou.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"KuGou\KuGou.exe")
+            };
+            foreach (var candidate in candidates)
+            {
+                if (File.Exists(candidate)) return candidate;
+            }
+            return null;
+        }
+
+        private static string ExtractQuotedPath(string command)
+        {
+            if (string.IsNullOrEmpty(command)) return null;
+            string trimmed = command.Trim();
+            if (trimmed.StartsWith("\"", StringComparison.Ordinal))
+            {
+                int end = trimmed.IndexOf('"', 1);
+                if (end > 1) return trimmed.Substring(1, end - 1);
+            }
+            int space = trimmed.IndexOf(' ');
+            return space > 0 ? trimmed.Substring(0, space) : trimmed;
+        }
+    }
+}

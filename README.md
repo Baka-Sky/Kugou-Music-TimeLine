@@ -1,0 +1,430 @@
+# Kugou Music TimeLine（酷狗音乐时间轴监视器）
+
+![截图](docs/screenshot.png)
+
+一个 Windows 桌面小工具，用 **C# / WPF / .NET Framework 4.8.1** 编写，实时读取酷狗音乐 PC 客户端当前播放歌曲的进度，以毫秒（`.000`）精度显示时间轴。
+
+> 非官方项目，与酷狗音乐官方无任何关联。使用前请阅读文末的[版权与免责声明](#版权与免责声明)。
+
+---
+
+## 目录
+
+- [功能](#功能)
+- [为什么常规手段拿不到时间轴](#为什么常规手段拿不到时间轴)
+- [本项目是如何获取的](#本项目是如何获取的)
+- [获取条件与开启步骤](#获取条件与开启步骤)
+- [构建与运行](#构建与运行)
+- [其他 APP 如何接入](#其他-app-如何接入)
+- [为什么不用 Rust，而是用 C#](#为什么不用-rust而是用-c)
+- [项目结构](#项目结构)
+- [已知限制与注意事项](#已知限制与注意事项)
+- [版权与免责声明](#版权与免责声明)
+
+---
+
+## 功能
+
+- **实时进度**：读取酷狗当前歌曲进度，大号数字显示 `mm:ss.fff`，精确到 `.000`。
+- **歌曲信息**：显示歌名、歌手、封面，以及播放/暂停状态。
+- **时间轴控件**：
+  - 进度条实时跟随酷狗（包括你在酷狗界面里任意点击、拖动进度条后的位置变化）。
+  - 鼠标悬停显示该位置的时间（`.000`）。
+  - 左键点击时间轴会把该位置时间复制到剪贴板。
+- **自动连接**：自动检测本机酷狗调试端口 `127.0.0.1:9225`，断线自动重连。
+- **一键重启酷狗并连接**：自动找到 `KuGou.exe`，关闭普通启动的旧进程，再以调试参数重新启动并等待连接。
+- **平滑显示**：约 25ms 轮询一次原始进度（原始精度 100ns），配合本机 `Stopwatch` 插值与单调保护，让 `.000` 读数平滑、不因上报抖动而回跳。
+
+---
+
+## 为什么常规手段拿不到时间轴
+
+### 1. SMTC：Windows 唯一通用的媒体通道，但酷狗不上报时间轴
+
+Windows 提供的通用媒体控制接口是 **SMTC（System Media Transport Controls）**，对应 API 为 `Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager`（WinRT）。任何第三方应用想通用地读取"其他播放器正在播什么、播到哪了"，正常只能走 SMTC。
+
+对酷狗 20.1.71.28046 实测结果：
+
+- ✅ 能拿到会话：`SourceAppUserModelId = KuGou.exe`
+- ✅ 能拿到歌曲元数据：`Title`、`Artist`、`AlbumTitle`、封面等
+- ✅ 能拿到播放状态：`PlaybackStatus = Playing / Paused`
+- ❌ **时间轴字段全部是默认值：**
+
+```text
+pos       = 00:00:00
+start     = 00:00:00
+end       = 00:00:00
+minSeek   = 00:00:00
+maxSeek   = 00:00:00
+lastUpdated = 1601-01-01T08:00:00.0000000+08:00   // 默认空值
+```
+
+- 调用 `TryChangePlaybackPositionAsync(...)` 虽然返回 `True`，但实际播放位置不会变化，也不会触发 `TimelinePropertiesChanged`。
+
+也就是说，酷狗只实现了 SMTC 的"媒体信息 + 播放状态"部分，**没有实现时间轴（Timeline）上报**。SMTC 又是 Windows 唯一的通用媒体通道，所以任何依赖 SMTC 读取进度的软件（包括各类桌面歌词、媒体监控、Lyricify 一类工具）都拿不到酷狗进度——**这是播放器侧的限制，不是调用方的问题**。
+
+### 2. UI Automation / MSAA：主界面是自绘窗口，读不到控件
+
+那退一步，用 Windows UI Automation 读取酷狗窗口里的进度条或时间文本行不行？也不行：
+
+- 酷狗主窗口类名为 `kugou_ui`，界面是自绘的（DirectUI + 内嵌 CEF 混合架构）。
+- UIAutomation 树从主窗口往下只有一个 `Pane`（名称"酷狗音乐"），没有任何子控件，找不到 `ProgressBar`、`Slider` 或显示时间的 `Text`。
+- 窗口标题只能提供 `歌手 - 歌名 - 酷狗音乐`，没有进度信息。
+
+所以 **UIA / MSAA 路线也走不通**。
+
+### 3. 结论
+
+常规外部通道（SMTC、UIA、MSAA）都拿不到酷狗的时间轴。要拿到毫秒级进度，只能利用酷狗客户端自身暴露的本地能力——它内置的 CEF 页面桥接。
+
+---
+
+## 本项目是如何获取的
+
+### 1. 酷狗内置的 CEF 页面与原生桥接
+
+酷狗 20.x 虽然是自绘界面，但内部嵌入了 CEF（Chromium Embedded Framework）来承载部分官方网页，例如：
+
+- `https://pc.service.kugou.com/yueku/...`（"为你推荐"、歌手页、歌单页等）
+- `https://pc.service.kugou.com/search/2024/...`（搜索页）
+
+这些网页里有一个原生 JS 桥接对象 `window.external`，提供：
+
+```js
+external.SuperCall(commandNumber, jsonArgs)
+```
+
+它把命令和参数传给酷狗原生层，原生层通过页面上的回调函数 `window[callbackName](jsonString)` 返回结果。
+
+实测可用的命令号（会随版本变化，仅供研究参考）：
+
+| 命令号 | 作用 | 参数示例 |
+| --- | --- | --- |
+| `864` | 读取当前播放信息（歌名、时长、原始进度、播放状态等） | `{"callback":"cb"}` |
+| `841` | 播放 / 暂停 | `{"status":"play"}` 或 `{"status":"pause"}` |
+| `842` | 设置音量 | `{"status":"50"}` |
+| `846` | 读取当前音量 | `{}` |
+| `45` | 播放队列（社区资料） | 队列 JSON |
+
+### 2. 给酷狗开启本地 CDP 调试端口
+
+酷狗支持自己的 CEF 调试开关（注意是下划线版 `--remote_debug_port`，不是 Chromium 常见的 `--remote-debugging-port`）：
+
+```text
+--remote_debug_port=9225 --remote-debugging-address=127.0.0.1
+```
+
+带这两个参数启动后，酷狗会在本机回环地址开启 Chrome DevTools Protocol（CDP）端口（仅 `127.0.0.1`，不对局域网开放）。此时访问：
+
+```http
+GET http://127.0.0.1:9225/json/list
+```
+
+会返回页面目标列表，里面能找到 `pc.service.kugou.com` 的官方页面（例如"为你推荐"），每个目标带有 `webSocketDebuggerUrl`。
+
+> 注意：如果酷狗已经用普通方式运行，单实例机制会忽略新传入的调试参数，必须先关闭所有酷狗进程再带参数启动。并且需要至少有一个官方页面（通常启动后会自动打开"为你推荐"；没有的话在酷狗里点开"推荐"页）。
+
+### 3. 通过 CDP 调用 864 读取进度
+
+通过 WebSocket 连接目标的 `webSocketDebuggerUrl`，发送 CDP 的 `Runtime.evaluate` 指令，并设置 `awaitPromise: true`、`returnByValue: true`，在页面里执行一段包装了 `SuperCall(864)` 的 Promise：
+
+```js
+(async () => {
+  const call = (cmd) => new Promise((resolve, reject) => {
+    const name = '__p_' + Math.random().toString(36).slice(2);
+    const timer = setTimeout(() => reject(new Error('timeout')), 2500);
+    window[name] = v => { clearTimeout(timer); delete window[name]; resolve(v); };
+    try { external.SuperCall(cmd, JSON.stringify({ callback: name })); }
+    catch (e) { clearTimeout(timer); reject(e); }
+  });
+  return await call(864);
+})()
+```
+
+返回值是一个 JSON 字符串，例如：
+
+```json
+{
+  "QueueSource": "{\"PanelInfo\":{\"ListID\":268445457,\"PanelID\":5}}",
+  "album_id": "508824",
+  "bitrate": "320000",
+  "cover": "http://imge.kugou.com/stdmusic/120/20241205/20241205192509888516.jpg",
+  "duration": "214000",
+  "filename": "Justin Bieber、Ludacris - Baby",
+  "hash": "8df5f64dd16b7324dab2fe81f1b1dba9",
+  "mix_song_id": "39930678",
+  "play_status": "playing",
+  "progress": "205853437",
+  "status": "1",
+  "type": "song"
+}
+```
+
+关键字段说明：
+
+| 字段 | 含义 |
+| --- | --- |
+| `progress` | 当前进度，单位是 **100ns（TimeSpan tick）**。`205853437` = 20.5853437 秒 = 20585.3437 毫秒。`1 ms = 10000` |
+| `duration` | 歌曲总时长，单位毫秒（`214000` = 214 秒） |
+| `play_status` | 播放状态：`playing` / `paused`（该版本暂停时也会出现 `pasued`） |
+| `filename` | `歌手 - 歌名` |
+| `hash` | 歌曲标识，用于识别切歌 |
+| `cover` | 封面图片 URL |
+| `status` | `"1"` 表示有有效播放信息 |
+
+### 4. 毫秒显示与平滑策略
+
+- 实测 CDP 往返耗时约 1–4ms，但酷狗内部的 `progress` 大约每 50–100ms 更新一次，并不是每次读取都变化。
+- 应用每 25ms 轮询一次 864：
+  - 拿到新的原始进度时，把它锚定到本机 `Stopwatch` 时间戳；
+  - 播放中按 `raw + 本地经过时间` 外推显示；
+  - 原始值未变化期间继续平滑外推；新值到来时用单调保护避免几毫秒级的回跳；
+  - 检测到 `progress` 突变（>300ms）或 `hash` / `filename` 变化时，视为用户在酷狗里点选了进度或切歌，立即重新锚定；
+  - 暂停时停止外推，直接显示最后一帧原始值；
+  - 最终读数钳制在 `[0, duration]`，向下取整到毫秒显示为 `.000`。
+
+> 需要说明的是：原始数据本身是 100ns 精度，但酷狗上报刷新间隔约 50–100ms，且外部工具无法精确补偿音频输出缓冲延迟。因此 `.000` 是"基于原始 100ns 时钟的毫秒级显示"，不代表与声卡实际出声时刻严格同步到毫秒。
+
+### 5. 控制能力与限制
+
+- 桥接里验证到的控制只有播放/暂停（841）与音量（842/846）。
+- **没有找到可靠的 seek（跳转到指定时间）命令**，所以本程序不会向酷狗发送未知命令；点击本程序时间轴只复制该位置的时间。
+- 在酷狗自己的进度条上点击/拖动后，本程序会在下一次轮询（几十毫秒内）同步到新的播放位置。
+
+### 6. 程序内部的实现路径
+
+- [`KugouCdpClient.cs`](KugouCdpClient.cs)：
+  - `HttpWebRequest` 请求 `http://127.0.0.1:9225/json/list`（显式 `Proxy = null`，避免系统代理干扰本地回环）；
+  - 优先选择 `/yueku/` 或 `/search/2024/` 的官方页面目标；
+  - `ClientWebSocket` 连接（携带 `Origin: http://127.0.0.1:9225`）；
+  - 后台接收循环按 CDP `id` 匹配 `TaskCompletionSource` 返回结果；
+  - 每次查询执行上述 Promise 包装脚本并解析 864 返回的 JSON。
+- [`MainWindow.xaml.cs`](MainWindow.xaml.cs)：
+  - 25ms 轮询循环 + 16ms 渲染计时器（UI 线程 `async/await`）；
+  - 歌曲信息/封面更新、进度锚定与平滑、状态展示；
+  - "重启酷狗并连接"：通过运行中进程路径 → 注册表 `HKCR\kugou\shell\open\command` → 常见安装目录定位 `KuGou.exe`，结束现有酷狗进程后带调试参数重启并等待连接。
+- [`TimelineControl.cs`](TimelineControl.cs)：自绘时间轴（轨道、渐变进度、滑块、悬停时间气泡、点击标记）。
+- [`TimeFormat.cs`](TimeFormat.cs)：`.000` 时间与总时长格式化。
+
+---
+
+## 获取条件与开启步骤
+
+要拿到进度，以下条件必须同时满足：
+
+### 条件 1：Windows + .NET Framework 4.8.1 运行时
+
+- 系统：Windows 10 22H2 / Windows 11 x64（开发与测试环境为 Windows 10 22H2 19045）。
+- 本程序目标框架是 **.NET Framework 4.8.1（net481）**，因此系统必须安装 **4.8.1 运行时**（而非仅仅安装开发包）。
+- 常见误区：
+  - "Microsoft .NET Framework 4.8.1 目标包 / SDK / Targeting Pack" 只是开发工具，**不是运行时**；
+  - 在 Windows 10 22H2 上安装 4.8.1 运行时常通过 KB5011048 / `NDP481-x86-x64-AllOS-ENU.exe` 完成，安装后通常**需要重启**才会生效。
+- 验证方法（PowerShell）：
+
+```powershell
+(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full').Release
+```
+
+  - `4.8.1` 应为 **533320 及以上**；
+  - 若仍是 `528372`，说明还是 `4.8`，运行时会弹窗提示需要 `.NETFramework,Version=v4.8.1`；
+  - 如果 `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending` 存在，需要先重启电脑。
+
+> 为什么不用 .NET 10 / 11？在部分 Windows 10 机器上（CPU 支持 CET 但系统未完整启用用户态 CET 时），.NET 10+ 运行时的进程会直接报 `Your Windows doesn't fully support CET`，连编译器 `csc.exe` 都会因此中止；而 .NET Framework 4.8.1 在 Windows 10 上兼容性最好，且无需额外运行时依赖，因此选择 net481。
+
+### 条件 2：安装并登录酷狗 PC 客户端
+
+- 官方酷狗音乐 Windows 客户端，实测版本 **20.1.71.28046**（社区同类工具在 20.0.22.27032 上验证过相同桥接，20.x 系列结构一致的可能性较高）。
+- 需要已登录的酷狗客户端（至少能正常打开"为你推荐"页面）。
+
+### 条件 3：带调试参数启动酷狗
+
+酷狗的所有 `KuGou.exe` 进程必须先退出，然后用以下参数启动：
+
+```powershell
+# 1. 结束已有的酷狗进程（会中断当前播放）
+Get-Process KuGou -ErrorAction SilentlyContinue | Stop-Process -Force
+
+# 2. 带调试端口参数启动（路径替换成你的实际安装路径）
+Start-Process 'D:\KGMusic\KuGou.exe' -ArgumentList '--remote_debug_port=9225 --remote-debugging-address=127.0.0.1'
+```
+
+要点：
+
+- 参数是 **`--remote_debug_port=9225`**（下划线）和 `--remote-debugging-address=127.0.0.1`，两个都要带；
+- 只对本机 `127.0.0.1` 开放，不需要管理员权限，也不需要改防火墙；
+- 或者直接运行本程序，点击右上角「**重启酷狗并连接**」按钮，程序会自动完成上面两步。
+
+### 条件 4：存在可用的官方页面目标
+
+- 启动后酷狗通常会打开「为你推荐」页（`pc.service.kugou.com/yueku/2024/find/...`）；
+- 如果没有，在酷狗客户端里点开 **推荐** 或 **搜索** 页面即可；
+- 验证调试端口和页面列表：
+
+```powershell
+curl.exe http://127.0.0.1:9225/json/list
+```
+
+  正常应返回一个 JSON 数组，其中包含 `url` 为 `https://pc.service.kugou.com/...`、`type` 为 `page` 的目标。
+
+满足以上条件后，直接运行本程序即可自动连接并显示实时时间。
+
+---
+
+## 构建与运行
+
+### 环境
+
+- Windows x64；
+- 能够编译 net481 WPF 的 MSBuild / Roslyn（Visual Studio Build Tools 或 .NET SDK）；
+- .NET Framework 4.8.1 运行时（运行程序时需要）。
+
+### 构建
+
+```powershell
+dotnet build KugouTimeline\KugouTimeline.csproj -c Release
+```
+
+或使用 Visual Studio / MSBuild 打开 `KugouTimeline.csproj` 构建。
+
+> 说明：本仓库在 Windows 10 上使用 **.NET 8 SDK** 成功构建 net481 WPF 项目（仅作为编译工具链）。如果本机默认 .NET SDK 是 10/11 且遇到 `Your Windows doesn't fully support CET` 编译失败，请改用 .NET 8 SDK 或 Visual Studio 的 MSBuild。运行程序本身只依赖 .NET Framework 4.8.1，不依赖 .NET 8。
+
+### 产物与运行
+
+```text
+KugouTimeline\bin\Release\net481\KugouTimeline.exe
+```
+
+双击运行；或先按[条件 3](#条件-3带调试参数启动酷狗)启动酷狗，再打开程序。
+
+---
+
+## 其他 APP 如何接入
+
+其他程序（桌面歌词、OSD 悬浮窗、直播工具、自动化脚本等）想获得酷狗实时进度，有两条路线：
+
+### 路线 A：直接复用本项目的 `KugouCdpClient.cs`
+
+把 [`KugouCdpClient.cs`](KugouCdpClient.cs) 复制到你的 C# 项目中即可。它只依赖：
+
+- `System.Net.WebSockets.ClientWebSocket`（.NET Framework 4.5+ / .NET Core / .NET 5+ 均可用）
+- `System.Web.Extensions`（`JavaScriptSerializer`，仅 .NET Framework 自带；迁移到 .NET 8+ 时把 JSON 解析换成 `System.Text.Json` 即可）
+
+调用示例：
+
+```csharp
+var client = new KugouCdpClient(9225); // 酷狗需先按条件 3 启动
+if (await client.TryConnectAsync())
+{
+    PlaybackSnapshot snap = await client.GetPlaybackAsync();
+    double positionMs = snap.ProgressTicks100Ns / 10000.0; // 100ns -> ms
+    double durationMs = snap.DurationMs;
+    string state = snap.PlayStatus; // playing / paused / pasued
+}
+```
+
+也可以直接参考 `MainWindow.xaml.cs` 里的锚定/插值逻辑实现平滑显示。
+
+### 路线 B：按协议自行实现（任意语言）
+
+任何语言只要能发 HTTP 请求和 WebSocket 即可接入：
+
+1. **条件检查**：确认 `http://127.0.0.1:9225/json/list` 可访问，且存在 `pc.service.kugou.com` 的 `page` 目标（`/yueku/` 或 `/search/2024/`）。若没有，提示用户按"获取条件"重启酷狗并打开推荐页。
+2. **连接 WebSocket**：连接目标中的 `webSocketDebuggerUrl`，握手时带上 `Origin: http://127.0.0.1:9225`。
+3. **发送 CDP 指令**：
+
+```json
+{
+  "id": 1,
+  "method": "Runtime.evaluate",
+  "params": {
+    "expression": "(async()=>{const call=(cmd)=>new Promise((res,rej)=>{const n='__p_'+Math.random().toString(36).slice(2);const t=setTimeout(()=>rej(new Error('timeout')),2500);window[n]=v=>{clearTimeout(t);delete window[n];res(v);};try{external.SuperCall(cmd,JSON.stringify({callback:n}));}catch(e){clearTimeout(t);rej(e);}});return await call(864);})()",
+    "returnByValue": true,
+    "awaitPromise": true
+  }
+}
+```
+
+4. **解析结果**：等待同 `id` 的响应，取 `result.result.value`（JSON 字符串），再解析出 `progress`、`duration`、`play_status`、`filename`、`hash`、`cover` 等字段。
+5. **换算与平滑**：
+
+```text
+positionMs = Number(progress) / 10000.0
+durationMs = Number(duration)
+```
+
+  - 轮询间隔建议 25–50ms，不要更高频；
+  - 播放中可用本地高精度时钟在两次原始更新之间插值；
+  - 通过 `hash` / `filename` 识别切歌，通过 `progress` 突变（如 >300ms）识别 seek；
+  - 暂停时停止插值。
+
+### 控制播放（可选）
+
+```js
+external.SuperCall(841, JSON.stringify({ status: "pause" })); // 暂停
+external.SuperCall(841, JSON.stringify({ status: "play" }));  // 继续播放
+```
+
+### 接入注意事项
+
+- **页面跳转/刷新**：酷狗切换页面后目标 id 和 `webSocketDebuggerUrl` 可能变化，需要重新请求 `/json/list` 并重连。
+- **单实例限制**：酷狗在普通方式启动后，再次传入调试参数可能被单实例机制忽略；接入方如要自动开启，可参考本项目的"重启酷狗"流程（结束所有 `KuGou.exe` 后带参数启动）。
+- **版本敏感**：`SuperCall` 命令号与返回字段属于客户端未公开接口，酷狗升级后可能改变；建议接入时做字段缺失/超时/断连兜底，并保留 SMTC 读取歌名/播放状态作为降级方案。
+- **安全**：9225 端口仅绑定 `127.0.0.1`，不要做端口转发或暴露到局域网/公网；同机任意进程连接该端口即可读取媒体信息，请自行评估环境安全。
+- **本程序没有对外提供 HTTP/WebSocket 服务**；其他 APP 接入要么引用代码，要么直接按上面的协议连接酷狗自身端口。
+
+---
+
+## 为什么不用 Rust，而是用 C#
+
+1. **开发者只精通 C#**
+   这个项目的目标是一个可靠、好改、能在 Windows 上直接运行的桌面小工具。用自己最熟悉的语言，能最快把功能做对、做稳，后续维护和排查问题成本也最低。项目总代码量只有几百行，领域逻辑集中在"连接本地 CDP → 调 `SuperCall(864)` → 解析进度 → WPF 展示"，C# / WPF / `ClientWebSocket` / 注册表 API 全部是 .NET Framework 现成能力。
+
+2. **语言不是这个项目的性能瓶颈**
+   本项目的耗时几乎全在等待酷狗返回（本地 WebSocket RTT 约 1–4ms）和 25ms 轮询间隔上，没有任何 CPU 密集计算。换成 Rust 不会带来数量级提升，只会额外增加 GUI 框架、打包分发、运行时依赖和 FFI/维护成本。
+
+3. **参考观点：[《别他妈使用 Rust 重写 Minecraft 的东西了》](https://cubk.cn/articles/stop-rewriting-minecraft-stuff-with-llm)**
+   那篇文章尽管语气激烈、讨论的是 Minecraft 社区用 Rust/C++ 重写模组的现象，但核心观点可以概括为：
+   - 编程语言只决定能力上限，**换语言重写本身并不等于质变**，不要迷信"用 Rust 重写一遍就飞升"；
+   - 应该按**实际场景、生态和开发者能力**选语言，为了语言信仰而重写，反而容易产出结构奇怪、维护更差的代码；
+   - 对绝大多数小而具体的工具场景，性能瓶颈根本不在语言，而在架构、协议和外部约束。
+   
+   本项目正是典型的小工具场景：瓶颈在酷狗客户端的未公开桥接和轮询机制，而不在 C# 本身。用 C# + WPF 实现是这个场景下最自然、最务实的选择。
+
+---
+
+## 项目结构
+
+```text
+KugouTimeline/
+├─ App.xaml / App.xaml.cs          # WPF 应用入口与样式
+├─ MainWindow.xaml / .xaml.cs      # 主界面：轮询、状态同步、重启酷狗、点击复制
+├─ KugouCdpClient.cs               # 酷狗调试端口发现 + CDP WebSocket + SuperCall(864)
+├─ TimelineControl.cs              # 自绘时间轴控件（悬停时间、点击标记、进度滑块）
+├─ TimeFormat.cs                   # 毫秒/时长格式化
+├─ KugouTimeline.csproj            # net481 WPF 项目文件
+├─ README.md
+└─ docs/screenshot.png
+```
+
+---
+
+## 已知限制与注意事项
+
+- **未公开接口**：完全依赖酷狗 20.x 的内部页面桥接与 CDP 调试开关，属于非官方、未承诺兼容的接口；酷狗更新后可能失效。
+- **必须带参数启动酷狗**：普通方式启动的酷狗不会开启 9225 端口，需要重启一次（本程序提供了按钮）。
+- **不支持程序内 seek**：桥接中未找到可靠的跳转命令，本程序不会尝试；在酷狗界面里点选进度条即可，程序会自动同步新的位置。
+- **`.000` 的含义**：原始进度是 100ns tick，显示按毫秒向下取整并做本地时钟插值；但酷狗上报刷新约 50–100ms，且无法补偿声卡输出延迟，因此不应把它当作与声音逐采样对齐的绝对时钟。
+- **切换歌曲/暂停/缓冲**：切歌由 `filename`/`hash` 变化识别；极短的缓冲状态切换可能有轻微跳变。
+- **需要在酷狗中打开官方页面**（推荐页/搜索页）才有可调试目标；只开本地歌曲列表页可能没有目标。
+- **关闭本程序不会关闭酷狗**；但「重启酷狗并连接」会先结束当前所有酷狗进程，正在播放的音乐会中断，需要重新播放。
+- **网络**：封面图由酷狗返回的 URL 直接加载；程序本身不向外部服务器上传任何播放数据。
+
+---
+
+## 版权与免责声明
+
+- **版权**：Copyright (c) 2026 Baka-Sky。本项目源代码基于 [MIT License](LICENSE) 开源；转载请注明出处与本仓库链接。本项目为个人非官方项目。
+- **商标与关联关系**：本项目与酷狗音乐、广州酷狗计算机科技有限公司及其关联公司**没有任何关联、合作、授权或认可关系**。"酷狗"、"酷狗音乐"、相关图标、界面、服务及商标归其权利人所有；本项目不包含、不修改、不再分发任何酷狗程序或第三方 SDK 文件。
+- **技术合规**：本项目仅通过用户本机已安装并运行的酷狗客户端自身提供的本地调试端口，读取其官方页面桥接返回的播放状态信息；不进行进程注入、不修改酷狗程序、不破解 DRM/加密、不下载或分发受版权保护的音频、不绕过会员或版权限制，也不会将用户的账号、Cookie、令牌或播放记录上传到任何第三方服务器（封面图直接从酷狗返回的图片 URL 加载）。
+- **使用风险**：本项目依赖未公开且可能随客户端版本变化的本地接口，可能因酷狗更新而失效，也可能引起播放中断或客户端行为异常。本软件按"原样"提供，不附带任何明示或默示的担保；因下载、安装或使用本项目（包括但不限于数据丢失、账号异常、客户端故障、法律合规风险）造成的任何直接或间接损失，作者均不承担责任。
+- **合规使用**：请遵守你所在地区的法律法规以及酷狗音乐的用户协议/软件许可协议。本工具仅供学习、研究与个人非商业使用；如相关权利人认为本项目侵犯了其合法权益，请联系作者删除或调整相关内容。
