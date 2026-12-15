@@ -345,6 +345,13 @@ namespace KugouTimeline
             if (target < 0) target = 0;
             if (target > _durationMs) target = _durationMs;
 
+            // 目标与当前位置几乎一致时不再发送 seek，避免酷狗无谓地重新缓冲
+            if (Math.Abs(target - _lastShownMs) < 150)
+            {
+                Timeline.PositionMs = _lastShownMs;
+                return;
+            }
+
             long nowSw = Stopwatch.GetTimestamp();
             // 乐观更新界面位置，随后由 864 轮询确认
             _anchorRawMs = target;
