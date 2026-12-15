@@ -2,7 +2,7 @@
 
 ![截图](docs/screenshot.png)
 
-一个 Windows 桌面小工具，用 **C# / WPF / .NET Framework 4.8.1** 编写，实时读取酷狗音乐 PC 客户端当前播放歌曲的进度，以毫秒（`.000`）精度显示时间轴。
+一个 Windows 桌面小工具，用 **C++/WinRT / WinUI 3（Windows App SDK）** 编写，实时读取酷狗音乐 PC 客户端当前播放歌曲的进度，以毫秒（`.000`）精度显示时间轴。（项目最初使用 C# / WPF / .NET Framework 4.8.1 实现，现已完整迁移到 WinUI 3 C++。）
 
 > 非官方项目，与酷狗音乐官方无任何关联。使用前请阅读文末的[版权与免责声明](#版权与免责声明)。
 
@@ -19,7 +19,7 @@
 - [如何添加启动参数](#如何添加启动参数)
 - [构建与运行](#构建与运行)
 - [其他 APP 如何接入](#其他-app-如何接入)
-- [为什么不用 Rust，而是用 C#](#为什么不用-rust而是用-c)
+- [技术栈选择与迁移：WinUI 3 C++](#技术栈选择与迁移winui-3-c)
 - [项目结构](#项目结构)
 - [已知限制与注意事项](#已知限制与注意事项)
 - [版权与免责声明](#版权与免责声明)
@@ -50,8 +50,8 @@
   - **左键点击或拖动时间轴可跳转酷狗播放进度**（松开鼠标时触发一次，精确到毫秒）：无参数模式调用酷狗自身 `kgplayer` seek 方法，调试端口模式通过 `SuperCall(841)` 的 `seek` 动作。
   - 时间轴下方显示范围起点 `00:00.000` 与总时长（含 `.000`）；顶部总时长同样显示到 `.000`。
 - **自动连接 / 重连**：自动识别本机正在运行的酷狗进程，酷狗启动或重启后自动连接，断线自动重连。
-- **可选调试端口模式（CDP）**：如果酷狗带 `--remote_debug_port` 参数启动，程序会自动升级到调试端口模式，额外支持封面显示、点击/拖动跳转进度。
-- **平滑显示**：约 25ms 轮询一次原始进度（原始精度 100ns），配合本机 `Stopwatch` 插值和 0.5x–1.5x 平滑追平，让 `.000` 读数不因上报抖动而抽动。
+- **可选调试端口模式（CDP）**：如果酷狗带 `--remote_debug_port` 参数启动，程序会自动升级到调试端口模式，通过酷狗官方页面的 `SuperCall(864/841)` 读取进度与控制播放（与无参数模式互为补充/对照）。
+- **平滑显示**：约 25ms 轮询一次原始进度（原始精度 100ns），配合本机高精度时钟（`QueryPerformanceCounter`）插值和 0.5x–1.5x 平滑追平，让 `.000` 读数不因上报抖动而抽动。
 
 ---
 
@@ -136,7 +136,7 @@ lastUpdated = 1601-01-01T08:00:00.0000000+08:00   // 默认空值
 
 3. 实测在酷狗 **20.1.71.28046** 上：正常方式启动酷狗（不带任何参数）后，内存模式读到的 `progress` / `duration` / `playState` 与调试端口模式 `864` 返回值逐毫秒一致（进度精度 100ns、时长精确到 10ms、暂停状态一致）。
 
-> 注意：以上是早期固定指针链方案，现已作为兼容回退路径；主读取路径改为下面更抗版本更新的特征定位方案。实现代码见 [`KugouMemoryReader.cs`](KugouMemoryReader.cs)。
+> 注意：以上是早期固定指针链方案，现已作为兼容回退路径；主读取路径改为下面更抗版本更新的特征定位方案。实现代码见 [`KugouMemoryReader.cpp`](KugouMemoryReader.cpp)。
 
 ### 更抗版本更新的定位（构造函数特征码 + 运行时自检）
 
@@ -153,9 +153,9 @@ lastUpdated = 1601-01-01T08:00:00.0000000+08:00   // 默认空值
 ### 封面：走微软 SMTC API
 
 - SMTC 虽然拿不到酷狗时间轴，但酷狗会上报媒体元数据（标题、歌手、封面缩略图）。
-- 程序通过 `Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager` 获取 `KuGou.exe` 会话，调用 `TryGetMediaPropertiesAsync()`，再通过 `Thumbnail.OpenReadAsync()` 读到封面 PNG/JPEG 字节流，转成 WPF `BitmapImage`。
+- 程序通过 `Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager` 获取 `KuGou.exe` 会话，调用 `TryGetMediaPropertiesAsync()`，再通过 `Thumbnail.OpenReadAsync()` 读到封面 PNG/JPEG 字节流，转成 WinUI 3 `BitmapImage`。
 - 每 500ms 刷新一次元数据，仅在检测到标题/歌手变化时重新读取封面，避免重复拉取。
-- 实现见 [`SmtcMetadataReader.cs`](SmtcMetadataReader.cs)（NuGet 依赖 `Microsoft.Windows.SDK.Contracts`）。
+- 实现见 [`SmtcMetadataReader.h`](SmtcMetadataReader.h) / [`SmtcMetadataReader.cpp`](SmtcMetadataReader.cpp)（通过 C++/WinRT 投影直接调用 Windows SDK 的 `Windows.Media.Control` API）。
 
 ### 无参数模式跳转进度（seek）
 
@@ -165,7 +165,7 @@ lastUpdated = 1601-01-01T08:00:00.0000000+08:00   // 默认空值
   `rcx = H; rdx = targetTicks; call [H.vtbl+0x50]`，随后短暂延迟循环（保持线程栈有效，等待酷狗异步 seek 任务完成）再返回并释放内存。
 - 目标 ticks = 目标毫秒 × 10000；实测跳到 30% 位置后 200ms 内进度即到达目标并继续播放。
 - 该功能需要以 `PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD` 打开酷狗进程（同用户权限即可，无需管理员）；不修改酷狗文件、不持久注入，只临时创建一次线程；部分安全软件可能对远程线程敏感。
-- 实现见 `KugouMemoryReader.cs` 的 `Seek()`。
+- 实现见 [`KugouMemoryReader.cpp`](KugouMemoryReader.cpp) 的 `Seek()`。
 
 ---
 
@@ -268,7 +268,7 @@ GET http://127.0.0.1:9225/json/list
 
 - 实测 CDP 往返耗时约 1–4ms，但酷狗内部的 `progress` 大约每 50–100ms 更新一次，并不是每次读取都变化。
 - 应用每 25ms 轮询一次 864：
-  - 拿到新的原始进度时，把它锚定到本机 `Stopwatch` 时间戳；
+  - 拿到新的原始进度时，把它锚定到本机高精度时钟（`QueryPerformanceCounter`）时间戳；
   - 播放中按 `raw + 本地经过时间` 外推显示；
   - 原始值未变化期间继续平滑外推；新值到来时用单调保护避免几毫秒级的回跳；
   - 检测到 `progress` 突变（>300ms）或 `hash` / `filename` 变化时，视为用户在酷狗里点选了进度或切歌，立即重新锚定；
@@ -294,18 +294,18 @@ GET http://127.0.0.1:9225/json/list
 
 ### 6. 程序内部的实现路径
 
-- [`KugouCdpClient.cs`](KugouCdpClient.cs)：
-  - `HttpWebRequest` 请求 `http://127.0.0.1:9225/json/list`（显式 `Proxy = null`，避免系统代理干扰本地回环）；
+- [`KugouCdpClient.h`](KugouCdpClient.h) / [`KugouCdpClient.cpp`](KugouCdpClient.cpp)：
+  - WinHTTP 请求 `http://127.0.0.1:9225/json/list`（`WINHTTP_ACCESS_TYPE_NO_PROXY`，避免系统代理干扰本地回环）；
   - 优先选择 `/yueku/` 或 `/search/2024/` 的官方页面目标；
-  - `ClientWebSocket` 连接（携带 `Origin: http://127.0.0.1:9225`）；
-  - 后台接收循环按 CDP `id` 匹配 `TaskCompletionSource` 返回结果；
-  - 每次查询执行上述 Promise 包装脚本并解析 864 返回的 JSON。
-- [`MainWindow.xaml.cs`](MainWindow.xaml.cs)：
-  - 25ms 轮询循环 + 16ms 渲染计时器（UI 线程 `async/await`）；
+  - WinRT `MessageWebSocket` 连接（携带 `Origin: http://127.0.0.1:9225`）；
+  - 后台接收回调按 CDP `id` 匹配待处理请求返回结果（`std::promise` 风格的响应表 + 条件变量）；
+  - 每次查询执行上述 Promise 包装脚本，并用 `Windows.Data.Json` 解析 864 返回的 JSON。
+- [`MainWindow.xaml`](MainWindow.xaml) / [`MainWindow.xaml.h`](MainWindow.xaml.h) / [`MainWindow.xaml.cpp`](MainWindow.xaml.cpp)：
+  - 后台工作线程 25ms 轮询循环 + UI 线程 16ms `DispatcherQueueTimer` 渲染计时器；
   - 歌曲信息/封面更新、进度锚定与平滑、状态展示；
+  - 时间轴由 XAML 组合元素实现（轨道、渐变进度、滑块、悬停时间气泡、拖动预览、点击/拖动松开发出 seek 请求），不再需要独立的自绘控件类；
   - "重启酷狗并连接"：通过运行中进程路径 → 注册表 `HKCR\kugou\shell\open\command` → 常见安装目录定位 `KuGou.exe`，结束现有酷狗进程后带调试参数重启并等待连接。
-- [`TimelineControl.cs`](TimelineControl.cs)：自绘时间轴（轨道、渐变进度、滑块、悬停时间气泡、拖动预览、点击/拖动松开发出 `SeekRequested`）。
-- [`TimeFormat.cs`](TimeFormat.cs)：`.000` 时间与总时长格式化。
+- [`TimeFormat.cpp`](TimeFormat.cpp)：`.000` 时间与总时长格式化。
 
 ---
 
@@ -317,24 +317,13 @@ GET http://127.0.0.1:9225/json/list
 
 要拿到进度，以下条件必须同时满足：
 
-### 条件 1：Windows + .NET Framework 4.8.1 运行时
+### 条件 1：Windows 10 / 11 x64
 
-- 系统：Windows 10 22H2 / Windows 11 x64（开发与测试环境为 Windows 10 22H2 19045）。
-- 本程序目标框架是 **.NET Framework 4.8.1（net481）**，因此系统必须安装 **4.8.1 运行时**（而非仅仅安装开发包）。
-- 常见误区：
-  - "Microsoft .NET Framework 4.8.1 目标包 / SDK / Targeting Pack" 只是开发工具，**不是运行时**；
-  - 在 Windows 10 22H2 上安装 4.8.1 运行时常通过 KB5011048 / `NDP481-x86-x64-AllOS-ENU.exe` 完成，安装后通常**需要重启**才会生效。
-- 验证方法（PowerShell）：
+- 系统：Windows 10 1809 及以上 / Windows 11 x64（开发与测试环境为 Windows 10 22H2 19045）。
+- 程序使用 **C++/WinRT + WinUI 3（Windows App SDK 2.7.2）** 编写，并采用 **Windows App SDK 自包含部署**：不需要额外安装 .NET Framework 或 Windows App Runtime，运行目录中的 DLL、`.pri` 等文件必须与 `KugouTimeline.exe` 放在一起。
+- 发布时请整体复制整个输出目录（例如 `KugouTimeline\x64\Release\KugouTimeline\`），不要只拷贝单个 exe。
 
-```powershell
-(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full').Release
-```
-
-  - `4.8.1` 应为 **533320 及以上**；
-  - 若仍是 `528372`，说明还是 `4.8`，运行时会弹窗提示需要 `.NETFramework,Version=v4.8.1`；
-  - 如果 `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending` 存在，需要先重启电脑。
-
-> 为什么不用 .NET 10 / 11？在部分 Windows 10 机器上（CPU 支持 CET 但系统未完整启用用户态 CET 时），.NET 10+ 运行时的进程会直接报 `Your Windows doesn't fully support CET`，连编译器 `csc.exe` 都会因此中止；而 .NET Framework 4.8.1 在 Windows 10 上兼容性最好，且无需额外运行时依赖，因此选择 net481。
+> 迁移说明：项目最初为兼容 Windows 10 22H2 而使用 C# / WPF / .NET Framework 4.8.1（避免部分机器上 .NET 10+ 的 CET 限制）；现已按需求完整迁移为 WinUI 3 C++，构建工具链要求见下方[构建与运行](#构建与运行)。
 
 ### 条件 2：安装并登录酷狗 PC 客户端
 
@@ -447,26 +436,36 @@ start "" "D:\KGMusic\KuGou.exe" --remote_debug_port=9225 --remote-debugging-addr
 ### 环境
 
 - Windows x64；
-- 能够编译 net481 WPF 的 MSBuild / Roslyn（Visual Studio Build Tools 或 .NET SDK）；首次构建需要通过 NuGet 还原 `Microsoft.Windows.SDK.Contracts`；
-- .NET Framework 4.8.1 运行时（运行程序时需要）。
+- **Visual Studio 2026 Insiders**（实测 18.14.12504.191，MSVC **19.52.37035 / 14.52 / v145** 工具集）或更新版本，包含「使用 C++ 的桌面开发」工作负载；
+- **Windows SDK 10.0.28000.0**（最新版；工程中 `WindowsTargetPlatformVersion` 固定为 `10.0.28000.0`）；
+- MSBuild 18.x（Visual Studio 自带）；
+- 首次构建时通过 NuGet 还原两个包：`Microsoft.WindowsAppSDK` **2.7.2** 与 `Microsoft.Windows.CppWinRT` **3.1.261203.4**；
+- 运行程序本身不需要 .NET 运行时或额外安装 Windows App Runtime（已启用 `WindowsAppSDKSelfContained=true` 自包含部署）。
+
+> 本机已将最新工具链加入用户环境变量 PATH 与 INCLUDE/LIB：
+> - PATH 追加 `...\VC\Tools\MSVC\14.52.37025\bin\Hostx64\x64`、`...\MSBuild\Current\Bin\amd64`、`...\Windows Kits\10\bin\10.0.28000.0\x64`；
+> - INCLUDE / LIB 指向 MSVC 14.52 与 Windows SDK 10.0.28000.0。
+> 新开终端即可直接使用 `cl`、`msbuild`。其他机器请按自己的 Visual Studio 安装路径配置，或使用 `vcvars64.bat` 启动开发者命令行。
 
 ### 构建
 
 ```powershell
-dotnet build KugouTimeline\KugouTimeline.csproj -c Release
+# 1. 还原 NuGet 包（首次或清理后）
+msbuild KugouTimeline\KugouTimeline.vcxproj /t:Restore /p:Configuration=Release /p:Platform=x64
+
+# 2. 构建（WinUI 3 C++ / C++/WinRT）
+msbuild KugouTimeline\KugouTimeline.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64
 ```
 
-或使用 Visual Studio / MSBuild 打开 `KugouTimeline.csproj` 构建。
-
-> 说明：本仓库在 Windows 10 上使用 **.NET 8 SDK** 成功构建 net481 WPF 项目（仅作为编译工具链）。如果本机默认 .NET SDK 是 10/11 且遇到 `Your Windows doesn't fully support CET` 编译失败，请改用 .NET 8 SDK 或 Visual Studio 的 MSBuild。运行程序本身只依赖 .NET Framework 4.8.1，不依赖 .NET 8。
+也可以用 Visual Studio 2026 打开 `KugouTimeline.vcxproj` 后直接生成。若 `msbuild` 尚未进入当前终端 PATH，请使用 Visual Studio 安装目录下的完整路径（如 `D:\VisualStudio\MSBuild\Current\Bin\amd64\MSBuild.exe`）执行。
 
 ### 产物与运行
 
 ```text
-KugouTimeline\bin\Release\net481\KugouTimeline.exe
+KugouTimeline\x64\Release\KugouTimeline\KugouTimeline.exe
 ```
 
-双击运行；或先按[条件 3](#条件-3带调试参数启动酷狗)启动酷狗，再打开程序。
+整个 `KugouTimeline\x64\Release\KugouTimeline\` 目录即为自包含发布目录（包含 Windows App SDK 运行时 DLL、`.pri` 资源等），请整体保留。双击 `KugouTimeline.exe` 运行；或先按[条件 3](#条件-3带调试参数启动酷狗)启动酷狗，再打开程序。
 
 ---
 
@@ -476,36 +475,38 @@ KugouTimeline\bin\Release\net481\KugouTimeline.exe
 
 ### 路线 0：无参数内存读取（推荐，用户无感）
 
-直接复用 [`KugouMemoryReader.cs`](KugouMemoryReader.cs)（推荐走构造函数特征码定位，失败回退旧指针链）：
+直接复用 [`KugouMemoryReader.h`](KugouMemoryReader.h) / [`KugouMemoryReader.cpp`](KugouMemoryReader.cpp)（推荐走构造函数特征码定位，失败回退旧指针链）：
 
 - 找到同时加载 `kgplayer.dll` 与 `kugou.dll` 的酷狗进程（通常也是主窗口进程）；
 - 通过构造函数特征码解析虚表并在私有可写内存中定位播放器对象；按对象字段只读读取 `positionTicks`（100ns）与 `durationTicks`（100ns），并做运行时自检与字段动态发现回退；歌名/歌手用 `GetWindowText` 取主窗口标题，播放状态用 SMTC `GetPlaybackInfo()`；
-- 封面/媒体元数据复用 [`SmtcMetadataReader.cs`](SmtcMetadataReader.cs)（微软 SMTC API）；
-- 跳转进度复用 `KugouMemoryReader.Seek()`（临时远程线程调用酷狗 `kgplayer` 自身 seek 方法）；
+- 封面/媒体元数据复用 [`SmtcMetadataReader.h`](SmtcMetadataReader.h) / [`SmtcMetadataReader.cpp`](SmtcMetadataReader.cpp)（微软 SMTC API）；
+- 跳转进度复用 `KugouMemoryReader::Seek()`（临时远程线程调用酷狗 `kgplayer` 自身 seek 方法）；
 - 不需要任何启动参数、不需要管理员权限、不需要用户做额外操作；
 - 局限：指针偏移仅针对酷狗 `20.1.71.28046` 验证，酷狗升级后可能需要重新逆向；seek 依赖临时远程线程，部分安全软件可能拦截；当前未实现播放/暂停/上一首/下一首控制；若需要这些控制，可结合路线 A/B 的调试端口模式。
 
-### 路线 A：直接复用本项目的 `KugouCdpClient.cs`（可选调试端口模式）
+### 路线 A：直接复用本项目的 `KugouCdpClient`（可选调试端口模式）
 
-把 [`KugouCdpClient.cs`](KugouCdpClient.cs) 复制到你的 C# 项目中即可。它只依赖：
+把 [`KugouCdpClient.h`](KugouCdpClient.h) / [`KugouCdpClient.cpp`](KugouCdpClient.cpp) 加入你的 C++/WinRT 项目即可。它依赖：
 
-- `System.Net.WebSockets.ClientWebSocket`（.NET Framework 4.5+ / .NET Core / .NET 5+ 均可用）
-- `System.Web.Extensions`（`JavaScriptSerializer`，仅 .NET Framework 自带；迁移到 .NET 8+ 时把 JSON 解析换成 `System.Text.Json` 即可）
+- WinHTTP（`winhttp.lib`）请求 `/json/list`；
+- WinRT `Windows.Networking.Sockets.MessageWebSocket`（`windowsapp.lib`）；
+- WinRT `Windows.Data.Json` 解析页面 JSON。
 
-调用示例：
+调用示例（在已初始化 `winrt::init_apartment(winrt::apartment_type::multi_threaded)` 的后台线程中）：
 
-```csharp
-var client = new KugouCdpClient(9225); // 酷狗需先按条件 3 启动
-if (await client.TryConnectAsync())
+```cpp
+KugouCore::KugouCdpClient client(9225); // 酷狗需先按条件 3 启动
+if (client.TryConnect())
 {
-    PlaybackSnapshot snap = await client.GetPlaybackAsync();
-    double positionMs = snap.ProgressTicks100Ns / 10000.0; // 100ns -> ms
-    double durationMs = snap.DurationMs;
-    string state = snap.PlayStatus; // playing / paused / pasued
+    auto snap = client.GetPlayback();
+    double positionMs = snap.progressTicks100Ns / 10000.0; // 100ns -> ms
+    double durationMs = snap.durationMs;
+    std::wstring state = snap.playStatus; // playing / paused / pasued
+    client.Seek(60000.0);                 // 可选：跳转到 60 秒
 }
 ```
 
-也可以直接参考 `MainWindow.xaml.cs` 里的锚定/插值逻辑实现平滑显示。
+也可以直接参考 `MainWindow.xaml.cpp` 里的锚定/插值逻辑实现平滑显示。
 
 ### 路线 B：按 CDP 协议自行实现（任意语言，可选调试端口模式）
 
@@ -560,13 +561,14 @@ external.SuperCall(841, JSON.stringify({ status: "seek", position: 60000 })); //
 
 ---
 
-## 为什么不用 Rust，而是用 C#
+## 技术栈选择与迁移：WinUI 3 C++
 
-1. **开发者只精通 C#**
-   这个项目的目标是一个可靠、好改、能在 Windows 上直接运行的桌面小工具。用自己最熟悉的语言，能最快把功能做对、做稳，后续维护和排查问题成本也最低。项目总代码量只有几百行，领域逻辑集中在"连接本地 CDP → 调 `SuperCall(864)` → 解析进度 → WPF 展示"，C# / WPF / `ClientWebSocket` / 注册表 API 全部是 .NET Framework 现成能力。
+1. **当前实现：C++/WinRT + WinUI 3（Windows App SDK）**
+   项目最初按 Windows 10 / .NET Framework 4.8.1 兼容性要求使用 C# / WPF 实现；现已按要求完整迁移到 **WinUI 3 C++**。C++/WinRT 直接投影 Windows SDK 与 Windows App SDK 的 WinRT API（SMTC、`MessageWebSocket`、`Windows.Data.Json` 等），没有托管运行时与 GC 依赖，配合 Windows App SDK 自包含部署，发布目录即可直接运行；界面使用 WinUI 3 XAML，进度插值与轮询由后台工作线程 + UI 渲染计时器完成。
 
-2. **语言不是这个项目的性能瓶颈**
-   本项目的耗时几乎全在等待酷狗返回（本地 WebSocket RTT 约 1–4ms）和 25ms 轮询间隔上，没有任何 CPU 密集计算。换成 Rust 不会带来数量级提升，只会额外增加 GUI 框架、打包分发、运行时依赖和 FFI/维护成本。
+2. **为什么不用 Rust**
+   - 本项目的目标平台是 Windows 桌面，WinUI 3 与 C++/WinRT 是一等公民，C++ 可以直接复用 Windows SDK、Win32（`ReadProcessMemory`、`VirtualQueryEx`、远程线程等）与 Windows App SDK 的全部能力，无需通过 FFI 桥接；
+   - 本项目的耗时几乎全在等待酷狗返回（本地轮询间隔 25ms、CDP 本地 RTT 约 1–4ms）和 UI 渲染上，没有任何 CPU 密集计算，换成 Rust 不会带来数量级提升，反而会增加 GUI 框架绑定、打包分发与维护成本。
 
 3. **参考观点：[《别他妈使用 Rust 重写 Minecraft 的东西了》](https://cubk.cn/articles/stop-rewriting-minecraft-stuff-with-llm)**
    那篇文章尽管语气激烈、讨论的是 Minecraft 社区用 Rust/C++ 重写模组的现象，但核心观点可以概括为：
@@ -574,7 +576,7 @@ external.SuperCall(841, JSON.stringify({ status: "seek", position: 60000 })); //
    - 应该按**实际场景、生态和开发者能力**选语言，为了语言信仰而重写，反而容易产出结构奇怪、维护更差的代码；
    - 对绝大多数小而具体的工具场景，性能瓶颈根本不在语言，而在架构、协议和外部约束。
    
-   本项目正是典型的小工具场景：瓶颈在酷狗客户端的未公开桥接和轮询机制，而不在 C# 本身。用 C# + WPF 实现是这个场景下最自然、最务实的选择。
+   本项目正是典型的小工具场景：瓶颈在酷狗客户端的未公开接口和轮询机制，而不在语言本身；按平台要求选择 WinUI 3 C++ 是最贴合 Windows 生态的做法。
 
 ---
 
@@ -582,14 +584,17 @@ external.SuperCall(841, JSON.stringify({ status: "seek", position: 60000 })); //
 
 ```text
 KugouTimeline/
-├─ App.xaml / App.xaml.cs          # WPF 应用入口与样式
-├─ MainWindow.xaml / .xaml.cs      # 主界面：无参数内存模式优先 + 可选 CDP 模式、轮询、平滑、跳转
-├─ KugouMemoryReader.cs            # 无参数模式：特征码定位 + 动态字段校验/回退读取进度/时长，Seek() 调用原生 seek
-├─ SmtcMetadataReader.cs           # 封面/媒体元数据：微软 Windows.Media.Control（SMTC）API
-├─ KugouCdpClient.cs               # 可选调试端口模式：CDP WebSocket + SuperCall(864/841)
-├─ TimelineControl.cs              # 自绘时间轴控件（悬停时间、拖动预览、进度滑块）
-├─ TimeFormat.cs                   # 毫秒/时长格式化
-├─ KugouTimeline.csproj            # net481 WPF 项目文件
+├─ App.xaml / App.xaml.h / .xaml.cpp   # WinUI 3 应用入口与样式
+├─ MainWindow.xaml / .xaml.h / .xaml.cpp # 主界面：无参数内存模式优先 + 可选 CDP 模式、工作线程轮询、平滑、时间轴交互与跳转
+├─ KugouMemoryReader.h / .cpp          # 无参数模式：特征码定位 + 动态字段校验/回退读取进度/时长，Seek() 调用原生 seek
+├─ SmtcMetadataReader.h / .cpp         # 封面/媒体元数据：微软 Windows.Media.Control（SMTC）API
+├─ KugouCdpClient.h / .cpp             # 可选调试端口模式：CDP WebSocket + SuperCall(864/841)
+├─ TimeFormat.h / .cpp                 # 毫秒/时长格式化
+├─ Util.h                              # QPC 时钟、UTF-8 转换、字符串处理等公共辅助
+├─ pch.h / pch.cpp                     # 预编译头
+├─ Project.idl                         # C++/WinRT 运行时类声明
+├─ app.manifest                        # DPI 感知与系统兼容性清单
+├─ KugouTimeline.vcxproj               # WinUI 3 C++ 项目文件（WindowsAppSDK 2.7.2 / CppWinRT）
 ├─ README.md
 └─ docs/
    ├─ screenshot.png
@@ -615,7 +620,7 @@ KugouTimeline/
 
 ## 参考与致谢
 
-- [taskbar-lyrics-displayer](https://gitee.com/EPSDA/taskbar-lyrics-displayer) 的酷狗音乐进度插件公开了“构造函数特征码 → 虚表 → 对象”的定位思路及字段说明；本项目用 C# 独立实现，并增加了字段自检、动态字段发现回退、SMTC 播放状态融合与界面展示。
+- [taskbar-lyrics-displayer](https://gitee.com/EPSDA/taskbar-lyrics-displayer) 的酷狗音乐进度插件公开了“构造函数特征码 → 虚表 → 对象”的定位思路及字段说明；本项目用 C++/WinRT 独立实现，并增加了字段自检、动态字段发现回退、SMTC 播放状态融合与界面展示。
 - 本项目早期还参考了酷狗官方页面桥接 `external.SuperCall` 的调试行为（仅用于可选 CDP 模式与逆向分析）。
 
 ## 版权与免责声明

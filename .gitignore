@@ -1,6 +1,10 @@
 bin/
 obj/
+x64/
+/KugouTimeline/
+Generated Files/
 .vs/
+packages/
 *.user
 *.suo
 *.cache
