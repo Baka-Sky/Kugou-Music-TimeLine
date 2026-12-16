@@ -1,6 +1,6 @@
 # Kugou Music TimeLine（酷狗音乐时间轴监视器）
 
-![截图](docs/screenshot.png)
+![截图](docs/screenshot-main.png)
 
 一个 Windows 桌面小工具，用 **C# / WPF / .NET 11（net11.0-windows）** 编写，实时读取酷狗音乐 PC 客户端当前播放歌曲的进度，以毫秒（`.000`）精度显示时间轴。窗口为固定 16:10（1086×693，不可缩放/最大化）布局：左侧为主界面（封面、歌名、进度、歌词与提示），右侧为 12 项诊断信息与收藏按钮。
 
@@ -28,7 +28,7 @@
 
 ## 演示视频
 
-<video controls width="780" poster="docs/screenshot.png">
+<video controls width="780" poster="docs/screenshot-main.png">
   <source src="docs/demo.mp4" type="video/mp4" />
   你的浏览器不支持 video 标签，请[点击观看演示视频](docs/demo.mp4)。
 </video>
@@ -610,7 +610,7 @@ KugouTimeline/
 ├─ Fonts/                          # HarmonyOS Sans SC 字体与许可证
 ├─ README.md
 └─ docs/
-   ├─ screenshot.png
+   ├─ screenshot-main.png
    └─ demo.mp4                   # 演示视频（约 53 秒）
 ```
 
