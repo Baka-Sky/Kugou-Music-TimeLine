@@ -1,35 +1,83 @@
-<Application
-    x:Class="KugouTimeline.App"
-    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:KugouTimeline">
-
+<Application x:Class="KugouTimeline.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             StartupUri="MainWindow.xaml">
     <Application.Resources>
-        <ResourceDictionary>
-            <SolidColorBrush x:Key="BgBrush" Color="#0F1115" />
-            <SolidColorBrush x:Key="CardBrush" Color="#171A21" />
-            <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F3F5F7" />
-            <SolidColorBrush x:Key="TextSecondaryBrush" Color="#8B93A1" />
-            <SolidColorBrush x:Key="AccentBrush" Color="#34D399" />
+        <SolidColorBrush x:Key="BgBrush" Color="#0F1115" />
+        <SolidColorBrush x:Key="CardBrush" Color="#171A21" />
+        <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F3F5F7" />
+        <SolidColorBrush x:Key="TextSecondaryBrush" Color="#8B93A1" />
+        <SolidColorBrush x:Key="AccentBrush" Color="#34D399" />
+        <FontFamily x:Key="HarmonyFont">pack://application:,,,/Fonts/#HarmonyOS Sans SC</FontFamily>
 
-            <FontFamily x:Key="HarmonyFont">ms-appx:///Fonts/HarmonyOS_Sans_SC_Regular.ttf#HarmonyOS Sans SC</FontFamily>
-            <FontFamily x:Key="HarmonyFontBold">ms-appx:///Fonts/HarmonyOS_Sans_SC_Bold.ttf#HarmonyOS Sans SC</FontFamily>
+        <Style x:Key="GhostButton" TargetType="Button">
+            <Setter Property="Foreground" Value="#E5E7EB" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Padding" Value="14,7" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd"
+                                Background="#20242E"
+                                BorderBrush="#303644"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2A2F3B" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#181C24" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.5" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
-            <Style TargetType="TextBlock">
-                <Setter Property="FontFamily" Value="{StaticResource HarmonyFont}" />
-                <Setter Property="Foreground" Value="#F3F5F7" />
-            </Style>
-
-            <Style x:Key="GhostButton" TargetType="Button">
-                <Setter Property="Foreground" Value="#E5E7EB" />
-                <Setter Property="Background" Value="#20242E" />
-                <Setter Property="BorderBrush" Value="#303644" />
-                <Setter Property="BorderThickness" Value="1" />
-                <Setter Property="CornerRadius" Value="8" />
-                <Setter Property="Padding" Value="14,7,14,7" />
-                <Setter Property="FontSize" Value="12" />
-                <Setter Property="FontFamily" Value="{StaticResource HarmonyFont}" />
-            </Style>
-        </ResourceDictionary>
+        <Style x:Key="FavoriteToggle" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="#C7CDD9" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Padding" Value="13,5" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="bd"
+                                Background="#1B2029"
+                                BorderBrush="#2C3342"
+                                BorderThickness="1"
+                                CornerRadius="15"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#252B37" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2A2417" />
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#F59E0B" />
+                                <Setter Property="Foreground" Value="#FBBF24" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.85" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Application.Resources>
 </Application>
